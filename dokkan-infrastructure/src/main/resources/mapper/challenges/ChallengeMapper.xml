@@ -1,0 +1,404 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.hb.dokkan.infrastructure.mysql.challenges.mapper.ChallengeMapper">
+
+    <select id="selectEventRecordId" resultType="java.lang.String">
+        SELECT id
+        FROM challenge_event
+        WHERE region = #{region}
+          AND language = #{language}
+          AND event_id = #{eventId}
+        LIMIT 1
+    </select>
+
+    <select id="selectStageRecordId" resultType="java.lang.String">
+        SELECT id
+        FROM challenge_stage
+        WHERE region = #{region}
+          AND language = #{language}
+          AND stage_id = #{stageId}
+        LIMIT 1
+    </select>
+
+    <select id="selectMapRecordId" resultType="java.lang.String">
+        SELECT id
+        FROM challenge_map
+        WHERE region = #{region}
+          AND language = #{language}
+          AND map_id = #{mapId}
+        LIMIT 1
+    </select>
+
+    <insert id="upsertEvent">
+        INSERT INTO challenge_event (
+            id, region, language, event_id, event_name, group_id, source_present, category_id,
+            stage_count, captured_stages, release_time, latest_stage_time, order_by_time, release_date_status,
+            source_updated_text, banner_list, banner_top, source_hash, source_payload, synced_time
+        ) VALUES (
+            #{id}, #{region}, #{language}, #{eventId}, #{eventName}, #{groupId}, 1, #{categoryId},
+            #{stageCount}, #{capturedStages}, #{releaseTime}, #{latestStageTime}, #{orderByTime}, #{releaseDateStatus},
+            #{sourceUpdatedText}, #{bannerList}, #{bannerTop}, #{sourceHash}, #{sourcePayload}, UTC_TIMESTAMP()
+        )
+        ON DUPLICATE KEY UPDATE
+            event_name = VALUES(event_name),
+            group_id = VALUES(group_id),
+            category_id = VALUES(category_id),
+            stage_count = VALUES(stage_count),
+            captured_stages = VALUES(captured_stages),
+            release_date_status = VALUES(release_date_status),
+            source_updated_text = VALUES(source_updated_text),
+            banner_list = VALUES(banner_list),
+            banner_top = VALUES(banner_top),
+            source_payload = VALUES(source_payload),
+            release_time = VALUES(release_time),
+            latest_stage_time = VALUES(latest_stage_time),
+            order_by_time = VALUES(order_by_time),
+            source_hash = VALUES(source_hash),
+            synced_time = UTC_TIMESTAMP(),
+            source_present = 1
+    </insert>
+
+    <update id="markStagesNotPresent">
+        UPDATE challenge_stage
+        SET source_present = 0
+        WHERE event_record_id = #{eventRecordId}
+    </update>
+
+    <update id="markMapsNotPresentByEvent">
+        UPDATE challenge_map
+        SET source_present = 0
+        WHERE stage_record_id IN (
+            SELECT id
+            FROM challenge_stage
+            WHERE event_record_id = #{eventRecordId}
+        )
+    </update>
+
+    <insert id="upsertStage">
+        INSERT INTO challenge_stage (
+            id, event_record_id, region, language, stage_id, stage_name, display_order, source_present,
+            release_time, release_date_status, attributes
+        ) VALUES (
+            #{id}, #{eventRecordId}, #{region}, #{language}, #{stageId}, #{stageName}, #{displayOrder}, 1,
+            #{releaseTime}, #{releaseDateStatus}, #{attributes}
+        )
+        ON DUPLICATE KEY UPDATE
+            event_record_id = VALUES(event_record_id),
+            stage_name = VALUES(stage_name),
+            display_order = VALUES(display_order),
+            source_present = 1,
+            release_time = VALUES(release_time),
+            release_date_status = VALUES(release_date_status),
+            attributes = VALUES(attributes)
+    </insert>
+
+    <insert id="upsertMapDirectory">
+        INSERT INTO challenge_map (
+            id, stage_record_id, region, language, map_id, difficulty, difficulty_name, act,
+            display_order, source_present, release_time, release_date_status, enemy_data_flag
+        ) VALUES (
+            #{id}, #{stageRecordId}, #{region}, #{language}, #{mapId}, #{difficulty}, #{difficultyName}, #{act},
+            #{displayOrder}, 1, #{releaseTime}, #{releaseDateStatus}, #{enemyDataFlag}
+        )
+        ON DUPLICATE KEY UPDATE
+            stage_record_id = VALUES(stage_record_id),
+            difficulty = VALUES(difficulty),
+            difficulty_name = VALUES(difficulty_name),
+            act = VALUES(act),
+            display_order = VALUES(display_order),
+            source_present = 1,
+            release_time = VALUES(release_time),
+            release_date_status = VALUES(release_date_status),
+            enemy_data_flag = VALUES(enemy_data_flag)
+    </insert>
+
+    <select id="selectMapSourceHash" resultType="java.lang.String">
+        SELECT source_hash
+        FROM challenge_map
+        WHERE id = #{mapRecordId}
+    </select>
+
+    <update id="touchMapSyncSuccess">
+        UPDATE challenge_map
+        SET last_sync_status = 'success',
+            last_checked_at = UTC_TIMESTAMP(),
+            last_error = NULL
+        WHERE id = #{mapRecordId}
+    </update>
+
+    <delete id="deleteEnemiesByMapRecordId">
+        DELETE FROM challenge_enemy
+        WHERE phase_record_id IN (
+            SELECT phase.id
+            FROM challenge_phase phase
+            INNER JOIN challenge_battle battle ON battle.id = phase.battle_record_id
+            WHERE battle.map_record_id = #{mapRecordId}
+        )
+    </delete>
+
+    <delete id="deletePhasesByMapRecordId">
+        DELETE FROM challenge_phase
+        WHERE battle_record_id IN (
+            SELECT id
+            FROM challenge_battle
+            WHERE map_record_id = #{mapRecordId}
+        )
+    </delete>
+
+    <delete id="deleteBattlesByMapRecordId">
+        DELETE FROM challenge_battle
+        WHERE map_record_id = #{mapRecordId}
+    </delete>
+
+    <insert id="insertBattle">
+        INSERT INTO challenge_battle (
+            id, map_record_id, battle_index, battle_number, space, boss_flag, attributes
+        ) VALUES (
+            #{id}, #{mapRecordId}, #{battleIndex}, #{battleNumber}, #{space}, #{bossFlag}, #{attributes}
+        )
+    </insert>
+
+    <insert id="insertPhase">
+        INSERT INTO challenge_phase (
+            id, battle_record_id, phase_index, phase_number, comment, attributes
+        ) VALUES (
+            #{id}, #{battleRecordId}, #{phaseIndex}, #{phaseNumber}, #{comment}, #{attributes}
+        )
+    </insert>
+
+    <insert id="insertEnemy">
+        INSERT INTO challenge_enemy (
+            id, phase_record_id, enemy_index, enemy_id, enemy_name, rarity, element, resource_id,
+            thumbnail, hp_value, atk_value, def_value, damage_reduction, conditional_dr, max_attacks,
+            base_sa_weight_share, super_only_finish, required_flag, available_flag, skill_definitions,
+            round_skill, super_attacks, ai_rules, attributes
+        ) VALUES (
+            #{id}, #{phaseRecordId}, #{enemyIndex}, #{enemyId}, #{enemyName}, #{rarity}, #{element}, #{resourceId},
+            #{thumbnail}, #{hpValue}, #{atkValue}, #{defValue}, #{damageReduction}, #{conditionalDr}, #{maxAttacks},
+            #{baseSaWeightShare}, #{superOnlyFinish}, #{requiredFlag}, #{availableFlag}, #{skillDefinitions},
+            #{roundSkill}, #{superAttacks}, #{aiRules}, #{attributes}
+        )
+    </insert>
+
+    <update id="updateMapSnapshot">
+        UPDATE challenge_map
+        SET source_available = #{sourceAvailable},
+            source_partial = #{sourcePartial},
+            capture_status = #{captureStatus},
+            data_status = #{dataStatus},
+            last_sync_status = #{lastSyncStatus},
+            phase_grouping_confirmed = #{phaseGroupingConfirmed},
+            display_type = #{displayType},
+            source_hash = #{sourceHash},
+            source_payload = #{sourcePayload},
+            last_observation = #{lastObservation},
+            last_checked_at = UTC_TIMESTAMP(),
+            synced_time = UTC_TIMESTAMP(),
+            last_error = NULL
+        WHERE id = #{mapRecordId}
+    </update>
+
+    <update id="updateMapNotCaptured">
+        UPDATE challenge_map
+        SET source_available = #{sourceAvailable},
+            source_partial = #{sourcePartial},
+            capture_status = #{captureStatus},
+            last_sync_status = #{lastSyncStatus},
+            last_observation = #{lastObservation},
+            last_checked_at = UTC_TIMESTAMP(),
+            last_error = NULL
+        WHERE region = #{region}
+          AND language = #{language}
+          AND map_id = #{mapId}
+    </update>
+
+    <update id="updateMapFailure">
+        UPDATE challenge_map
+        SET last_sync_status = #{syncStatus},
+            last_checked_at = UTC_TIMESTAMP(),
+            last_error = #{error}
+        WHERE region = #{region}
+          AND language = #{language}
+          AND map_id = #{mapId}
+    </update>
+
+    <select id="selectEventPage" resultType="java.util.LinkedHashMap">
+        SELECT e.event_id AS `eventId`,
+               e.event_name AS `eventName`,
+               e.order_by_time AS `orderByTime`,
+               e.banner_list AS `bannerList`,
+               e.banner_top AS `bannerTop`,
+               e.release_time AS `releaseTime`,
+               e.latest_stage_time AS `latestStageTime`,
+               e.stage_count AS `stageCount`,
+               COUNT(m.id) AS `mapCount`,
+               SUM(CASE WHEN m.data_status IN (#{capturedStatus}, #{partialStatus}) THEN 1 ELSE 0 END) AS `capturedCount`,
+               MAX(m.last_checked_at) AS `lastCheckedAt`,
+               MAX(m.last_error) AS `lastError`
+        FROM challenge_event e
+        LEFT JOIN challenge_stage s ON s.event_record_id = e.id
+        LEFT JOIN challenge_map m ON m.stage_record_id = s.id AND m.source_present = 1
+        WHERE e.region = #{region}
+          AND e.language = #{language}
+          AND e.source_present = 1
+          AND e.event_name LIKE #{keywordPattern}
+        GROUP BY e.id
+        <if test="dataStatus != null">
+            HAVING SUM(CASE WHEN m.data_status = #{dataStatus} THEN 1 ELSE 0 END) &gt; 0
+        </if>
+        ORDER BY e.order_by_time DESC, e.event_id DESC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="countEvents" resultType="long">
+        <choose>
+            <when test="dataStatus == null">
+                SELECT COUNT(DISTINCT e.id)
+                FROM challenge_event e
+                LEFT JOIN challenge_stage s ON s.event_record_id = e.id
+                LEFT JOIN challenge_map m ON m.stage_record_id = s.id AND m.source_present = 1
+                WHERE e.region = #{region}
+                  AND e.language = #{language}
+                  AND e.source_present = 1
+                  AND e.event_name LIKE #{keywordPattern}
+            </when>
+            <otherwise>
+                SELECT COUNT(*)
+                FROM (
+                    SELECT e.id
+                    FROM challenge_event e
+                    LEFT JOIN challenge_stage s ON s.event_record_id = e.id
+                    LEFT JOIN challenge_map m ON m.stage_record_id = s.id AND m.source_present = 1
+                    WHERE e.region = #{region}
+                      AND e.language = #{language}
+                      AND e.source_present = 1
+                      AND e.event_name LIKE #{keywordPattern}
+                    GROUP BY e.id
+                    HAVING SUM(CASE WHEN m.data_status = #{dataStatus} THEN 1 ELSE 0 END) &gt; 0
+                ) filtered_events
+            </otherwise>
+        </choose>
+    </select>
+
+    <select id="selectEventDetail" resultType="java.util.LinkedHashMap">
+        SELECT event_id AS `eventId`,
+               event_name AS `eventName`,
+               release_time AS `releaseTime`,
+               latest_stage_time AS `latestStageTime`,
+               stage_count AS `stageCount`,
+               banner_list AS `bannerList`,
+               banner_top AS `bannerTop`
+        FROM challenge_event
+        WHERE region = #{region}
+          AND language = #{language}
+          AND event_id = #{eventId}
+    </select>
+
+    <select id="selectStagesByEvent" resultType="java.util.LinkedHashMap">
+        SELECT stage_id AS `stageId`,
+               stage_name AS `stageName`,
+               display_order AS `displayOrder`
+        FROM challenge_stage
+        WHERE event_record_id = (
+            SELECT id
+            FROM challenge_event
+            WHERE region = #{region}
+              AND language = #{language}
+              AND event_id = #{eventId}
+        )
+          AND source_present = 1
+        ORDER BY display_order
+    </select>
+
+    <select id="selectMapsByStage" resultType="java.util.LinkedHashMap">
+        SELECT map_id AS `mapId`,
+               difficulty_name AS `difficultyName`,
+               act AS `act`,
+               display_order AS `displayOrder`,
+               capture_status AS `captureStatus`,
+               data_status AS `dataStatus`,
+               last_sync_status AS `lastSyncStatus`,
+               source_available AS `sourceAvailable`,
+               source_partial AS `sourcePartial`,
+               synced_time AS `syncedTime`,
+               last_checked_at AS `lastCheckedAt`,
+               last_error AS `lastError`
+        FROM challenge_map
+        WHERE stage_record_id = (
+            SELECT id
+            FROM challenge_stage
+            WHERE region = #{region}
+              AND language = #{language}
+              AND stage_id = #{stageId}
+        )
+          AND source_present = 1
+        ORDER BY display_order
+    </select>
+
+    <select id="selectMapDetail" resultType="java.util.LinkedHashMap">
+        SELECT map_id AS `mapId`,
+               difficulty_name AS `difficultyName`,
+               act AS `act`,
+               data_status AS `dataStatus`,
+               capture_status AS `captureStatus`,
+               last_sync_status AS `lastSyncStatus`,
+               source_partial AS `sourcePartial`,
+               phase_grouping_confirmed AS `phaseGroupingConfirmed`,
+               display_type AS `displayType`,
+               synced_time AS `syncedTime`,
+               last_error AS `lastError`,
+               id AS `mapRecordId`
+        FROM challenge_map
+        WHERE region = #{region}
+          AND language = #{language}
+          AND map_id = #{mapId}
+    </select>
+
+    <select id="selectBattlesByMap" resultType="java.util.LinkedHashMap">
+        SELECT battle_number AS `battleNumber`,
+               space AS `space`,
+               boss_flag AS `bossFlag`,
+               id AS `id`
+        FROM challenge_battle
+        WHERE map_record_id = (
+            SELECT id
+            FROM challenge_map
+            WHERE region = #{region}
+              AND language = #{language}
+              AND map_id = #{mapId}
+        )
+        ORDER BY battle_index
+    </select>
+
+    <select id="selectPhasesByBattle" resultType="java.util.LinkedHashMap">
+        SELECT phase_number AS `phaseNumber`,
+               comment AS `comment`,
+               id AS `id`
+        FROM challenge_phase
+        WHERE battle_record_id = #{battleRecordId}
+        ORDER BY phase_index
+    </select>
+
+    <select id="selectEnemiesByPhase" resultType="java.util.LinkedHashMap">
+        SELECT enemy_id AS `id`,
+               enemy_name AS `name`,
+               rarity AS `rarity`,
+               element AS `element`,
+               hp_value AS `hp`,
+               atk_value AS `atk`,
+               def_value AS `def`,
+               damage_reduction AS `dr`,
+               max_attacks AS `max_attacks`,
+               base_sa_weight_share AS `base_sa_chance`,
+               thumbnail AS `thumbnail`,
+               skill_definitions AS `skills`,
+               round_skill AS `round_skill`,
+               super_attacks AS `attacks`,
+               ai_rules AS `ai`
+        FROM challenge_enemy
+        WHERE phase_record_id = #{phaseRecordId}
+        ORDER BY enemy_index
+    </select>
+
+</mapper>

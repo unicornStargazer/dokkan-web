@@ -4,7 +4,7 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 
 /**
- * @Description xxxxx
+ * @Description 响应错误码
  * @Author stargazer
  * @Date 2025/3/9 18:42
  **/
@@ -12,9 +12,11 @@ import lombok.Getter;
 @AllArgsConstructor
 public enum ResponseErrorCode {
 
-    SUCCESS("000000","调用成功"),
+    SUCCESS("200","调用成功"),
 
-    FAILED_DEFAULT("500", "系统错误");
+    FAILED_DEFAULT("500", "系统错误"),
+
+    ;
 
     private final String errorCode;
 

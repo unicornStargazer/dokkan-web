@@ -1,0 +1,14 @@
+# Default ignored files
+/shelf/
+# Editor-based HTTP Client requests
+/httpRequests/
+# Datasource local storage ignored files
+**/target/**
+.idea
+.claude
+*.md
+.aone_copilot
+.gemini
+*.iml
+.codex
+/data/card-icons/
