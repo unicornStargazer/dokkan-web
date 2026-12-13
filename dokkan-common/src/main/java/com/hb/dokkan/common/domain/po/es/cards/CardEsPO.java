@@ -160,6 +160,12 @@ public class CardEsPO implements Serializable {
      **/
     private Long nextCardId;
 
+    /**
+     * 本体卡片 ID（初始形态为空，变身/形态卡非空，用于列表页原生 ES 过滤初始形态）。
+     **/
+    @IndexField(fieldType = FieldType.LONG)
+    private Long baseCardId;
+
 
     /**
      * **************** 基础信息-end

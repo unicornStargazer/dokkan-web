@@ -8,6 +8,7 @@ import com.hb.dokkan.common.domain.po.mysql.link.DokkanLinkPO;
 import com.hb.dokkan.infrastructure.mysql.links.mapper.DokkanLinkMapper;
 import org.springframework.stereotype.Repository;
 
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -23,8 +24,35 @@ public class DokkanLinkRepository extends ServiceImpl<DokkanLinkMapper, DokkanLi
      * 根据链接id列表查询链接列表
      */
     public List<DokkanLinkPO> queryLinksByIds(List<Integer> linkIds) {
+        if (CollectionUtils.isEmpty(linkIds)) {
+            return Lists.newArrayList();
+        }
         LambdaQueryWrapper<DokkanLinkPO> wrapper = new LambdaQueryWrapper<>();
         wrapper.in(DokkanLinkPO::getLinkId, linkIds);
+        return queryLinks(wrapper);
+    }
+
+    /**
+     * 根据 Long 型链接 ID 集合批量查询链接字典。
+     **/
+    public List<DokkanLinkPO> queryLinksByLongIds(Collection<Long> linkIds) {
+        if (CollectionUtils.isEmpty(linkIds)) {
+            return Lists.newArrayList();
+        }
+        LambdaQueryWrapper<DokkanLinkPO> wrapper = new LambdaQueryWrapper<>();
+        wrapper.in(DokkanLinkPO::getLinkId, linkIds);
+        return queryLinks(wrapper);
+    }
+
+    /**
+     * 根据链接名称集合批量查询链接字典（用于旧数据缺少 card_link_rel 时的回退补全）。
+     **/
+    public List<DokkanLinkPO> queryLinksByNames(Collection<String> linkNames) {
+        if (CollectionUtils.isEmpty(linkNames)) {
+            return Lists.newArrayList();
+        }
+        LambdaQueryWrapper<DokkanLinkPO> wrapper = new LambdaQueryWrapper<>();
+        wrapper.in(DokkanLinkPO::getLinkName, linkNames);
         return queryLinks(wrapper);
     }
 

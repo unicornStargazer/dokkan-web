@@ -34,6 +34,19 @@ public class DokkanCardRepository extends ServiceImpl<DokkanCardMapper, CardPO> 
     }
 
     /**
+     * 按本体卡 ID 升序查询该卡片关联的全部变身/形态卡。
+     **/
+    public List<CardPO> listFormsByBaseCardId(Long baseCardId) {
+        if (baseCardId == null) {
+            return Lists.newArrayList();
+        }
+        return lambdaQuery()
+                .eq(CardPO::getBaseCardId, baseCardId)
+                .orderByAsc(CardPO::getCardId)
+                .list();
+    }
+
+    /**
      * 批量查询卡牌Id
      **/
     public List<CardPO> batchQueryByCardIds(List<Long> cardIds) {

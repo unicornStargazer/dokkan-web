@@ -28,6 +28,10 @@ public enum ExceptionErrorCode {
 
     CATEGORY_NOT_FOUND("980817", CategoryConstants.CATEGORY_NOT_FOUND_ERROR_MESSAGE),
 
+    CALC_PARAM_ERROR("980818", "计算参数错误"),
+
+    CALC_CARD_NOT_FOUND("980819", "未找到对应卡片"),
+
     ;
 
     private final String errorCode;

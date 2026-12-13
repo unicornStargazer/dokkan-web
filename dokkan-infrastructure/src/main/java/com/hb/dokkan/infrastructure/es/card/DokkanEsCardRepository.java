@@ -238,6 +238,9 @@ public class DokkanEsCardRepository {
                 .eq(Objects.nonNull(queryOption.getCarnivalFlag()), CardEsPO::getCarnivalFlag, queryOption.getCarnivalFlag())
                 .eq(Objects.nonNull(queryOption.getFreeCardFlag()), CardEsPO::getFreeCardFlag, queryOption.getFreeCardFlag())
                 .like(StringUtils.isNotBlank(queryOption.getCardName()), CardEsPO::getCardName, queryOption.getCardName());
+        if (Boolean.TRUE.equals(queryOption.getOnlyBaseForm())) {
+            wrapper.not(w -> w.exists(CardEsPO::getBaseCardId));
+        }
         if (MapUtils.isEmpty(queryOption.getOrderBy())) {
             wrapper.orderByDesc(CardEsPO::getOrderByTime);
         } else {

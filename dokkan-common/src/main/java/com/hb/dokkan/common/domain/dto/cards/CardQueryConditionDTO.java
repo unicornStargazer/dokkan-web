@@ -89,4 +89,9 @@ public class CardQueryConditionDTO implements Serializable {
      * value: true: 降序, false: 升序（与 ES 查询实现保持一致）
      **/
     private Map<String, Boolean> orderBy;
+
+    /**
+     * 是否仅查询初始形态卡片（走 ES 原生 must_not exists base_card_id 过滤）。
+     **/
+    private Boolean onlyBaseForm;
 }

@@ -18,6 +18,11 @@ public class DokkanBizException extends RuntimeException{
         this.error = error;
     }
 
+    public DokkanBizException(ExceptionErrorCode error, String detailMessage) {
+        super(detailMessage);
+        this.error = error;
+    }
+
     public DokkanBizException(ExceptionErrorCode error, Throwable cause){
         super(error.getErrorMsg(),cause);
         this.error = error;

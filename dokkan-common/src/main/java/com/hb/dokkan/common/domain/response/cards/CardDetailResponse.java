@@ -2,6 +2,8 @@ package com.hb.dokkan.common.domain.response.cards;
 
 import com.hb.dokkan.common.domain.po.es.cards.CardEsPotentialDTO;
 import com.hb.dokkan.common.domain.po.es.cards.CardEsStateDTO;
+import com.hb.dokkan.common.domain.vo.cards.CardFormVO;
+import com.hb.dokkan.common.domain.vo.cards.CardLinkDetailVO;
 import com.hb.dokkan.common.domain.vo.skill.SkillVO;
 import com.hb.dokkan.common.domain.vo.special.SpecialVO;
 import lombok.Data;
@@ -133,6 +135,11 @@ public class CardDetailResponse implements Serializable {
     private String links;
 
     /**
+     * 卡片关联的链接技能详情列表（按卡片链接顺序排列，含 Lv.1 与 Lv.10 描述）。
+     **/
+    private List<CardLinkDetailVO> linkDetails;
+
+    /**
      * 三围潜力值
      **/
     @IndexField(fieldType = FieldType.NESTED, nestedOrObjectClass = CardEsPotentialDTO.class)
@@ -142,6 +149,16 @@ public class CardDetailResponse implements Serializable {
      * 变身后cardId
      **/
     private Long nextCardId;
+
+    /**
+     * 本体卡 ID（变身形态卡非空，初始形态为空）。
+     **/
+    private Long baseCardId;
+
+    /**
+     * 完整变身形态链（按初始 -> 变身顺序排列，仅多形态卡非空）。
+     **/
+    private List<CardFormVO> forms;
 
 
     /**
