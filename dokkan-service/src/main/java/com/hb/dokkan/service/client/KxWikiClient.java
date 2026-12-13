@@ -195,6 +195,137 @@ public class KxWikiClient {
     }
 
     /**
+     * 查询单字段原画 URL；不请求 enrichment 或 extras 数据。
+     **/
+    public Optional<String> getCardArtworkUrl(long cardId) {
+        return Optional.ofNullable(getCardArtworkUrls(cardId).get(cardId));
+    }
+
+    /**
+     * 请求本体卡片详情并一次提取本体与所有形态的原画 URL，避免对形态 ID 发起非法查询。
+     *
+     * @param baseCardId 本体卡片 ID
+     * @return 按卡片 ID 映射的有效原画 URL，源站未提供原画的卡片不包含在结果中
+     **/
+    public Map<Long, String> getCardArtworkUrls(long baseCardId) {
+        Optional<Map<String, Object>> response = getCardArtworkResponse(baseCardId);
+        Map<String, Object> detail = response.orElseThrow(
+                () -> new DokkanBizException(ExceptionErrorCode.GET_WIKI_INFO_ERROR));
+        Object sourceCardId = detail == null ? null : detail.get("id");
+        if (!(sourceCardId instanceof Number number) || number.longValue() != baseCardId) {
+            throw new DokkanBizException(ExceptionErrorCode.GET_WIKI_INFO_ERROR);
+        }
+        Map<Long, String> urls = new LinkedHashMap<>();
+        String baseUrl = extractArtworkUrl(detail.get("artwork"), detail.get("artwork_url"));
+        if (baseUrl != null) {
+            urls.put(baseCardId, baseUrl);
+        }
+        Object artworkValue = detail.get("artwork");
+        if (artworkValue instanceof Map<?, ?> artwork) {
+            collectFormArtworkUrls(artwork.get("forms"), urls);
+        }
+        collectLegacyFormArtworkUrls(detail.get("forms"), urls);
+        return urls;
+    }
+
+    /**
+     * 提取单个原画对象或扁平字段中的 URL，兼容 artwork_url 与 url 两种键名。
+     **/
+    private String extractArtworkUrl(Object artworkValue, Object directArtworkUrl) {
+        String direct = readOptionalString(directArtworkUrl);
+        if (direct != null) {
+            return direct;
+        }
+        if (artworkValue == null) {
+            return null;
+        }
+        if (!(artworkValue instanceof Map<?, ?> artwork)) {
+            throw new DokkanBizException(ExceptionErrorCode.GET_WIKI_INFO_ERROR);
+        }
+        String nestedArtworkUrl = readOptionalString(artwork.get("artwork_url"));
+        if (nestedArtworkUrl != null) {
+            return nestedArtworkUrl;
+        }
+        return readOptionalString(artwork.get("url"));
+    }
+
+    /**
+     * 从本体 artwork.forms 列表提取各形态卡片的原画 URL。
+     **/
+    private void collectFormArtworkUrls(Object formsValue, Map<Long, String> target) {
+        if (formsValue == null) {
+            return;
+        }
+        if (!(formsValue instanceof List<?> forms)) {
+            throw new DokkanBizException(ExceptionErrorCode.GET_WIKI_INFO_ERROR);
+        }
+        for (Object item : forms) {
+            if (!(item instanceof Map<?, ?> formArtwork)) {
+                throw new DokkanBizException(ExceptionErrorCode.GET_WIKI_INFO_ERROR);
+            }
+            Object cardIdValue = formArtwork.get("card_id");
+            if (!(cardIdValue instanceof Number cardId)) {
+                continue;
+            }
+            String url = extractArtworkUrl(formArtwork, null);
+            if (url != null) {
+                target.putIfAbsent(cardId.longValue(), url);
+            }
+        }
+    }
+
+    /**
+     * 兼容旧结构中挂在顶层 forms[].artwork 或 forms[].artwork_url 的形态原画。
+     **/
+    private void collectLegacyFormArtworkUrls(Object formsValue, Map<Long, String> target) {
+        if (!(formsValue instanceof List<?> forms)) {
+            return;
+        }
+        for (Object item : forms) {
+            if (!(item instanceof Map<?, ?> form)) {
+                continue;
+            }
+            Object cardIdValue = form.get("card_id");
+            if (!(cardIdValue instanceof Number cardId)) {
+                continue;
+            }
+            String url = extractArtworkUrl(form.get("artwork"), form.get("artwork_url"));
+            if (url != null) {
+                target.putIfAbsent(cardId.longValue(), url);
+            }
+        }
+    }
+
+    /**
+     * 校验可选字符串字段，非字符串视为上游结构异常。
+     **/
+    private String readOptionalString(Object value) {
+        if (value == null) {
+            return null;
+        }
+        if (!(value instanceof String text)) {
+            throw new DokkanBizException(ExceptionErrorCode.GET_WIKI_INFO_ERROR);
+        }
+        return org.apache.commons.lang3.StringUtils.trimToNull(text);
+    }
+
+    /**
+     * 仅读取原画回填所需的卡片详情 JSON map；跳过繁转简以降低回填 CPU 与内存开销。
+     **/
+    private Optional<Map<String, Object>> getCardArtworkResponse(long cardId) {
+        Optional<String> raw = request(String.format(CardSyncConstants.KX_WIKI_CARD_DETAIL_PATH, cardId),
+                null, properties.getLang(), null, null, false);
+        if (raw.isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.ofNullable(JsonUtils.json2Map(raw.get(), String.class, Object.class));
+        } catch (RuntimeException exception) {
+            throw new DokkanBizException(ExceptionErrorCode.GET_WIKI_INFO_ERROR, exception);
+        }
+    }
+
+    /**
      * 查询卡片详情，保留原始 JSON 供内容 hash 使用；失败返回空 Optional。
      **/
     public Optional<KxWikiCardDetailDTO> getCardDetail(long cardId) {
@@ -388,6 +519,14 @@ public class KxWikiClient {
      */
     private Optional<String> request(String path, Integer page, String language,
                                      String parameterName, Object parameterValue) {
+        return request(path, page, language, parameterName, parameterValue, true);
+    }
+
+    /**
+     * 发起带可选查询参数的 KX Wiki 请求；仅提取 URL 时可跳过全量 JSON 繁转简。
+     **/
+    private Optional<String> request(String path, Integer page, String language,
+                                     String parameterName, Object parameterValue, boolean simplifyText) {
         for (int attempt = 0; attempt <= properties.getRetryTimes(); attempt++) {
             try {
                 rateLimiter.acquire();
@@ -402,8 +541,11 @@ public class KxWikiClient {
                     }
                     return builder.build();
                 }).retrieve().bodyToMono(String.class).timeout(Duration.ofMillis(properties.getTimeoutMills())).block();
-                // 先解码 JSON 转义，再繁转简；URL、模板和字段名保持原值。
-                return Optional.ofNullable(raw == null ? null : JsonUtils.simplifyJsonText(raw));
+                if (raw == null) {
+                    return Optional.empty();
+                }
+                // 常规同步先解码 JSON 转义再繁转简；纯 URL 提取场景保留原 JSON。
+                return Optional.of(simplifyText ? JsonUtils.simplifyJsonText(raw) : raw);
             } catch (RuntimeException exception) {
                 boolean retryable = isRetryable(exception);
                 if (!retryable || attempt == properties.getRetryTimes()) {

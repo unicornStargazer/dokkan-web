@@ -20,6 +20,7 @@ public interface KxWikiEsConvert {
      **/
     @Mapping(target = "id", expression = "java(String.valueOf(card.getCardId()))")
     @Mapping(target = "superEzaFlag", source = "sezaFlag")
+    @Mapping(target = "artworkUrl", source = "artworkUrl")
     @Mapping(target = "attributes", ignore = true)
     CardEsPO cardToEs(CardPO card);
 

@@ -47,6 +47,11 @@ public class CardEsPO implements Serializable {
      **/
     private String cardIcon;
     /**
+     * KX Wiki 卡片原画 URL。
+     **/
+    @IndexField(fieldType = FieldType.KEYWORD)
+    private String artworkUrl;
+    /**
      * 卡片name
      **/
     private String cardName;

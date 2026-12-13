@@ -7,7 +7,10 @@ import com.hb.dokkan.infrastructure.mysql.cards.mapper.DokkanCardMapper;
 import org.springframework.stereotype.Repository;
 import org.springframework.util.CollectionUtils;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import com.hb.dokkan.common.domain.request.cards.CardTagBatchRequest;
 
 /**
@@ -50,6 +53,43 @@ public class DokkanCardRepository extends ServiceImpl<DokkanCardMapper, CardPO> 
             }
         }
         return result;
+    }
+
+    /**
+     * 读取卡片 ID、本体卡 ID 与原画 URL，用于按本体分组的单字段补齐和安全重试。
+     **/
+    public List<CardPO> listArtworkMetadata() {
+        return lambdaQuery().select(CardPO::getCardId, CardPO::getBaseCardId, CardPO::getArtworkUrl)
+                .orderByAsc(CardPO::getCardId).list();
+    }
+
+    /**
+     * 仅写入 artwork 字段，不更新主表其余字段及自动更新时间。
+     **/
+    public int updateArtworkUrlIfMissing(Long cardId, String artworkUrl) {
+        return baseMapper.updateArtworkUrlIfMissing(cardId, artworkUrl);
+    }
+
+    /**
+     * 按批次单条 SQL 写入缺失的 artwork_url，减少数据库往返次数；大集合自动按 500 条分片。
+     **/
+    public int batchUpdateArtworkUrlsIfMissing(Map<Long, String> artworkUrls) {
+        if (artworkUrls == null || artworkUrls.isEmpty()) {
+            return 0;
+        }
+        if (artworkUrls.size() <= BATCH_QUERY_MAX_SIZE) {
+            return baseMapper.batchUpdateArtworkUrlsIfMissing(artworkUrls);
+        }
+        int updated = 0;
+        List<Map.Entry<Long, String>> entries = new ArrayList<>(artworkUrls.entrySet());
+        for (List<Map.Entry<Long, String>> chunk : Lists.partition(entries, BATCH_QUERY_MAX_SIZE)) {
+            Map<Long, String> batch = new LinkedHashMap<>(chunk.size());
+            for (Map.Entry<Long, String> entry : chunk) {
+                batch.put(entry.getKey(), entry.getValue());
+            }
+            updated += baseMapper.batchUpdateArtworkUrlsIfMissing(batch);
+        }
+        return updated;
     }
 
     /**

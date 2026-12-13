@@ -57,6 +57,14 @@ public class KxWikiFormDTO implements Serializable {
      **/
     private String thumbnail;
     /**
+     * 源站形态原画资源。
+     **/
+    private KxWikiArtworkDTO artwork;
+    /**
+     * 旧版源站响应的扁平形态原画 URL。
+     **/
+    private String artworkUrl;
+    /**
      * 按 base、eza、seza 区分的卡片状态数据。
      **/
     private List<KxWikiStateDTO> states;

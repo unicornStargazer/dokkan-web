@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.hb.dokkan.infrastructure.mysql.cards.mapper.DokkanCardMapper">
+
+    <update id="updateArtworkUrlIfMissing">
+        UPDATE card
+        SET artwork_url = #{artworkUrl},
+            update_time = update_time
+        WHERE card_id = #{cardId}
+          AND (artwork_url IS NULL OR artwork_url = '')
+    </update>
+
+    <update id="batchUpdateArtworkUrlsIfMissing">
+        UPDATE card
+        SET artwork_url = CASE card_id
+        <foreach collection="artworkUrls" index="cardId" item="artworkUrl">
+            WHEN #{cardId} THEN #{artworkUrl}
+        </foreach>
+        END,
+            update_time = update_time
+        WHERE card_id IN
+        <foreach collection="artworkUrls" index="cardId" item="artworkUrl" open="(" separator="," close=")">
+            #{cardId}
+        </foreach>
+          AND (artwork_url IS NULL OR artwork_url = '')
+    </update>
+
+</mapper>

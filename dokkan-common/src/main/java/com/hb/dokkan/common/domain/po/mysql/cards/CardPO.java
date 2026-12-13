@@ -109,6 +109,10 @@ public class CardPO extends BasePO {
      **/
     private String thumbnail;
     /**
+     * KX Wiki 卡片原画 URL。
+     **/
+    private String artworkUrl;
+    /**
      * KX Wiki 源数据哈希。
      **/
     private String sourceHash;

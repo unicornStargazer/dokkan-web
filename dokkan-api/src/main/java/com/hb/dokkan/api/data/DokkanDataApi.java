@@ -79,10 +79,15 @@ public class DokkanDataApi {
      **/
     @PostMapping("/sync-start")
     public DokkanResponse<String> startSync(@RequestBody SyncStartRequest request) {
-        log.info("startSync request:{}", JsonUtils.object2Json(request));
-        DokkanResponse<String> response = dataDelegate.startSync(request);
-        log.info("startSync response:{}", JsonUtils.object2Json(response));
-        return response;
+        return dataDelegate.startSync(request);
+    }
+
+    /**
+     * 仅补齐卡片 artwork URL，不执行全量卡片同步。
+     **/
+    @PostMapping("/backfill-artwork")
+    public DokkanResponse<String> backfillArtwork() {
+        return dataDelegate.startArtworkBackfill();
     }
 
     /**

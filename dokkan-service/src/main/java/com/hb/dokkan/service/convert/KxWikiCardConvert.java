@@ -46,14 +46,18 @@ public class KxWikiCardConvert {
         CardPO card = baseCard(detail.getId(), detail.getName(), detail.getUnitName(), detail.getTitle(), detail.getRarity(),
                 detail.getElement(), detail.getCost(), detail.getResourceId(), detail.getThumbnail(), detail.getCharacterId(),
                 release, hash, detail.getPotential(), parentStates);
+        card.setArtworkUrl(artworkUrl(detail.getArtwork(), detail.getArtworkUrl()));
         aggregate.getCards().add(card);
         appendChildren(aggregate, card, detail.getStates(), parentStates, enrichment.getStates(), extras, false);
+        Map<Long, String> formArtworkUrls = formArtworkUrls(detail.getArtwork());
         // 形态卡继承对应状态的队长技和分类；资源、属性及技能仍取形态自身。
         for (KxWikiFormDTO form : safe(detail.getForms())) {
             Map<String, KxWikiStateDTO> formStates = stateMap(form.getStates());
             CardPO formCard = baseCard(form.getCardId(), form.getName(), form.getUnitName(), detail.getTitle(),
                     form.getRarity(), form.getElement(), form.getCost(), form.getResourceId(), form.getThumbnail(),
                     detail.getCharacterId(), release, hash, detail.getPotential(), parentStates);
+            String formArtwork = formArtworkUrls.get(form.getCardId());
+            formCard.setArtworkUrl(formArtwork != null ? formArtwork : artworkUrl(form.getArtwork(), form.getArtworkUrl()));
             formCard.setBaseCardId(detail.getId());
             formCard.setFormKind(form.getKind());
             KxWikiStateDTO formBase = formStates.get(CardStateEnum.BASE.getKey());
@@ -65,6 +69,41 @@ public class KxWikiCardConvert {
             appendChildren(aggregate, formCard, form.getStates(), parentStates, formEnrichment, extras, true);
         }
         return aggregate;
+    }
+
+    /**
+     * 索引本体 artwork.forms 中的形态原画，按形态 card_id 匹配。
+     **/
+    private Map<Long, String> formArtworkUrls(KxWikiArtworkDTO artwork) {
+        if (artwork == null || artwork.getForms() == null || artwork.getForms().isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<Long, String> urls = new LinkedHashMap<>();
+        for (KxWikiArtworkDTO formArtwork : artwork.getForms()) {
+            if (formArtwork == null || formArtwork.getCardId() == null) {
+                continue;
+            }
+            String url = artworkUrl(formArtwork, null);
+            if (url != null) {
+                urls.putIfAbsent(formArtwork.getCardId(), url);
+            }
+        }
+        return urls;
+    }
+
+    /**
+     * 读取有效 artwork URL；源站未提供原画时保留为空。
+     **/
+    private String artworkUrl(KxWikiArtworkDTO artwork, String legacyArtworkUrl) {
+        if (artwork == null) {
+            return StringUtils.trimToNull(legacyArtworkUrl);
+        }
+        String preferred = StringUtils.trimToNull(artwork.getArtworkUrl());
+        if (preferred != null) {
+            return preferred;
+        }
+        String fallback = StringUtils.trimToNull(artwork.getUrl());
+        return fallback != null ? fallback : StringUtils.trimToNull(legacyArtworkUrl);
     }
 
     /**

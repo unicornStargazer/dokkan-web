@@ -24,6 +24,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -177,8 +178,9 @@ public class KxWikiSyncPersistenceTest {
         configuration.setMapUnderscoreToCamelCase(true);
         factory.setConfiguration(configuration);
         factory.setDataSource(dataSource);
+        factory.setMapperLocations(new PathMatchingResourcePatternResolver()
+                .getResources("classpath*:mapper/sync/KxWikiSyncMapper.xml"));
         SqlSessionFactory sessions = Objects.requireNonNull(factory.getObject());
-        sessions.getConfiguration().addMapper(KxWikiSyncMapper.class);
         return new KxWikiSyncRepository(new SqlSessionTemplate(sessions).getMapper(KxWikiSyncMapper.class));
     }
 

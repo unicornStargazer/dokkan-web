@@ -1,20 +1,23 @@
 package com.hb.dokkan.infrastructure.mysql.challenges;
 
-import com.hb.dokkan.common.utils.JsonUtils;
-import com.hb.dokkan.common.utils.DateUtils;
 import com.hb.dokkan.common.constants.CardSyncConstants;
-import org.springframework.jdbc.core.JdbcTemplate;
+import com.hb.dokkan.common.utils.DateUtils;
+import com.hb.dokkan.common.utils.JsonUtils;
+import com.hb.dokkan.infrastructure.mysql.challenges.mapper.ChallengeMapper;
+import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
+import java.sql.Timestamp;
 import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
-import java.sql.Timestamp;
-import java.util.Date;
 
 /**
  * @Description 活动挑战数据持久化访问类
@@ -25,17 +28,17 @@ import java.util.Date;
 public class ChallengeRepository {
 
     /**
-     * 挑战域数据库访问模板。
+     * 挑战域 MyBatis Mapper。
      **/
-    private final JdbcTemplate jdbcTemplate;
+    private final ChallengeMapper challengeMapper;
 
     /**
-     * 注入挑战域数据库访问模板。
+     * 注入挑战域 MyBatis Mapper。
      *
-     * @param jdbcTemplate Spring JDBC 模板
+     * @param challengeMapper 挑战数据访问接口
      */
-    public ChallengeRepository(JdbcTemplate jdbcTemplate) {
-        this.jdbcTemplate = jdbcTemplate;
+    public ChallengeRepository(ChallengeMapper challengeMapper) {
+        this.challengeMapper = challengeMapper;
     }
 
     /**
@@ -52,9 +55,8 @@ public class ChallengeRepository {
         Map<String, Object> sourceEvent = mapValue(detail.get("event"));
         long eventId = longValue(event.get("id"));
         String eventRecordId = findOrCreateEvent(region, language, event, sourceEvent, eventId);
-        jdbcTemplate.update("UPDATE challenge_stage SET source_present=0 WHERE event_record_id=?", eventRecordId);
-        jdbcTemplate.update("UPDATE challenge_map SET source_present=0 WHERE stage_record_id IN " +
-                "(SELECT id FROM challenge_stage WHERE event_record_id=?)", eventRecordId);
+        challengeMapper.markStagesNotPresent(eventRecordId);
+        challengeMapper.markMapsNotPresentByEvent(eventRecordId);
         List<?> stages = listValue(sourceEvent.get("stages"));
         for (int stageIndex = 0; stageIndex < stages.size(); stageIndex++) {
             Map<String, Object> stage = mapValue(stages.get(stageIndex));
@@ -79,53 +81,47 @@ public class ChallengeRepository {
     public boolean replaceMapSnapshot(String region, String language, long mapId, Map<String, Object> detail) {
         String mapRecordId = findMapId(region, language, mapId);
         String sourceHash = JsonUtils.sourceHash(JsonUtils.object2Json(detail));
-        String existingHash = jdbcTemplate.queryForObject(
-                "SELECT source_hash FROM challenge_map WHERE id = ?", String.class, mapRecordId);
+        String existingHash = challengeMapper.selectMapSourceHash(mapRecordId);
         if (Objects.equals(sourceHash, existingHash)) {
-            jdbcTemplate.update("""
-                    UPDATE challenge_map SET last_sync_status='success', last_checked_at=UTC_TIMESTAMP(),
-                    last_error=NULL WHERE id=?
-                    """, mapRecordId);
+            challengeMapper.touchMapSyncSuccess(mapRecordId);
             return false;
         }
         List<Object> battles = listValue(detail.get("battles"));
-        jdbcTemplate.update("""
-                DELETE FROM challenge_enemy WHERE phase_record_id IN (
-                    SELECT phase.id FROM challenge_phase phase
-                    INNER JOIN challenge_battle battle ON battle.id = phase.battle_record_id
-                    WHERE battle.map_record_id = ?)
-                """, mapRecordId);
-        jdbcTemplate.update("""
-                DELETE FROM challenge_phase WHERE battle_record_id IN (
-                    SELECT id FROM challenge_battle WHERE map_record_id = ?)
-                """, mapRecordId);
-        jdbcTemplate.update("DELETE FROM challenge_battle WHERE map_record_id = ?", mapRecordId);
+        challengeMapper.deleteEnemiesByMapRecordId(mapRecordId);
+        challengeMapper.deletePhasesByMapRecordId(mapRecordId);
+        challengeMapper.deleteBattlesByMapRecordId(mapRecordId);
         for (int battleIndex = 0; battleIndex < battles.size(); battleIndex++) {
             Map<String, Object> battle = mapValue(battles.get(battleIndex));
             String battleRecordId = UUID.randomUUID().toString();
-            jdbcTemplate.update("""
-                    INSERT INTO challenge_battle
-                    (id, map_record_id, battle_index, battle_number, space, boss_flag, attributes)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """, battleRecordId, mapRecordId, battleIndex, intValue(battle.get("number")),
-                    stringValue(battle.get("space")), booleanValue(battle.get("boss")), json(battle));
+            Map<String, Object> battleParams = new HashMap<>();
+            battleParams.put("id", battleRecordId);
+            battleParams.put("mapRecordId", mapRecordId);
+            battleParams.put("battleIndex", battleIndex);
+            battleParams.put("battleNumber", intValue(battle.get("number")));
+            battleParams.put("space", stringValue(battle.get("space")));
+            battleParams.put("bossFlag", booleanValue(battle.get("boss")));
+            battleParams.put("attributes", json(battle));
+            challengeMapper.insertBattle(battleParams);
             List<Object> rounds = listValue(battle.get("rounds"));
             for (int phaseIndex = 0; phaseIndex < rounds.size(); phaseIndex++) {
                 savePhase(battleRecordId, phaseIndex, mapValue(rounds.get(phaseIndex)));
             }
         }
-        jdbcTemplate.update("""
-                UPDATE challenge_map SET source_available = ?, source_partial = ?, capture_status = ?,
-                data_status = ?, last_sync_status = ?, phase_grouping_confirmed = ?, display_type = ?,
-                source_hash = ?, source_payload = ?, last_observation = ?, last_checked_at = UTC_TIMESTAMP(),
-                synced_time = UTC_TIMESTAMP(), last_error = NULL WHERE id = ?
-                """, booleanValue(detail.get("available")), booleanValue(detail.get("partial")),
-                stringValue(detail.get("capture_status")), Boolean.TRUE.equals(detail.get("partial"))
-                        ? CardSyncConstants.CHALLENGE_DATA_STATUS_PARTIAL
-                        : CardSyncConstants.CHALLENGE_DATA_STATUS_CAPTURED,
-                CardSyncConstants.CHALLENGE_MAP_SYNC_STATUS_SUCCESS,
-                booleanValue(detail.get("phase_grouping_confirmed")), stringValue(detail.get("display_type")),
-                sourceHash, json(without(detail, "battles")), json(detail), mapRecordId);
+        Map<String, Object> snapshotParams = new HashMap<>();
+        snapshotParams.put("sourceAvailable", booleanValue(detail.get("available")));
+        snapshotParams.put("sourcePartial", booleanValue(detail.get("partial")));
+        snapshotParams.put("captureStatus", stringValue(detail.get("capture_status")));
+        snapshotParams.put("dataStatus", Boolean.TRUE.equals(detail.get("partial"))
+                ? CardSyncConstants.CHALLENGE_DATA_STATUS_PARTIAL
+                : CardSyncConstants.CHALLENGE_DATA_STATUS_CAPTURED);
+        snapshotParams.put("lastSyncStatus", CardSyncConstants.CHALLENGE_MAP_SYNC_STATUS_SUCCESS);
+        snapshotParams.put("phaseGroupingConfirmed", booleanValue(detail.get("phase_grouping_confirmed")));
+        snapshotParams.put("displayType", stringValue(detail.get("display_type")));
+        snapshotParams.put("sourceHash", sourceHash);
+        snapshotParams.put("sourcePayload", json(without(detail, "battles")));
+        snapshotParams.put("lastObservation", json(detail));
+        snapshotParams.put("mapRecordId", mapRecordId);
+        challengeMapper.updateMapSnapshot(snapshotParams);
         return true;
     }
 
@@ -138,13 +134,16 @@ public class ChallengeRepository {
      * @param detail 源地图响应
      */
     public void recordNotCaptured(String region, String language, long mapId, Map<String, Object> detail) {
-        jdbcTemplate.update("""
-                UPDATE challenge_map SET source_available = ?, source_partial = ?, capture_status = ?,
-                last_sync_status = ?, last_observation = ?, last_checked_at = UTC_TIMESTAMP(),
-                last_error = NULL WHERE region = ? AND language = ? AND map_id = ?
-                """, booleanValue(detail.get("available")), booleanValue(detail.get("partial")),
-                stringValue(detail.get("capture_status")), CardSyncConstants.CHALLENGE_MAP_SYNC_STATUS_SUCCESS,
-                json(detail), region, language, mapId);
+        Map<String, Object> params = new HashMap<>();
+        params.put("sourceAvailable", booleanValue(detail.get("available")));
+        params.put("sourcePartial", booleanValue(detail.get("partial")));
+        params.put("captureStatus", stringValue(detail.get("capture_status")));
+        params.put("lastSyncStatus", CardSyncConstants.CHALLENGE_MAP_SYNC_STATUS_SUCCESS);
+        params.put("lastObservation", json(detail));
+        params.put("region", region);
+        params.put("language", language);
+        params.put("mapId", mapId);
+        challengeMapper.updateMapNotCaptured(params);
     }
 
     /**
@@ -156,10 +155,8 @@ public class ChallengeRepository {
      * @param error 错误摘要
      */
     public void recordMapFailure(String region, String language, long mapId, String error) {
-        jdbcTemplate.update("""
-                UPDATE challenge_map SET last_sync_status = ?, last_checked_at = UTC_TIMESTAMP(),
-                last_error = ? WHERE region = ? AND language = ? AND map_id = ?
-                """, CardSyncConstants.CHALLENGE_MAP_SYNC_STATUS_FAILED, error, region, language, mapId);
+        challengeMapper.updateMapFailure(CardSyncConstants.CHALLENGE_MAP_SYNC_STATUS_FAILED,
+                error, region, language, mapId);
     }
 
     /**
@@ -175,26 +172,10 @@ public class ChallengeRepository {
      */
     public List<Map<String, Object>> listEvents(String region, String language, String keyword,
                                                 String dataStatus, int offset, int limit) {
-        String statusClause = dataStatus == null ? "" :
-                " HAVING SUM(CASE WHEN m.data_status = ? THEN 1 ELSE 0 END) > 0";
-        String sql = """
-                SELECT e.event_id AS eventId, e.event_name AS eventName, e.order_by_time AS orderByTime,
-                e.stage_count AS stageCount, COUNT(m.id) AS mapCount,
-                SUM(CASE WHEN m.data_status IN (?, ?) THEN 1 ELSE 0 END) AS capturedCount,
-                MAX(m.last_checked_at) AS lastCheckedAt, MAX(m.last_error) AS lastError
-                FROM challenge_event e LEFT JOIN challenge_stage s ON s.event_record_id = e.id
-                LEFT JOIN challenge_map m ON m.stage_record_id = s.id AND m.source_present = 1
-                WHERE e.region = ? AND e.language = ? AND e.source_present = 1 AND e.event_name LIKE ?
-                """ + " GROUP BY e.id" + statusClause +
-                " ORDER BY e.order_by_time DESC, e.event_id DESC LIMIT ? OFFSET ?";
-        List<Object> args = new ArrayList<>(List.of(CardSyncConstants.CHALLENGE_DATA_STATUS_CAPTURED,
-                CardSyncConstants.CHALLENGE_DATA_STATUS_PARTIAL, region, language, "%" + keyword + "%"));
-        if (dataStatus != null) {
-            args.add(dataStatus);
-        }
-        args.add(limit);
-        args.add(offset);
-        return jdbcTemplate.queryForList(sql, args.toArray());
+        return challengeMapper.selectEventPage(
+                CardSyncConstants.CHALLENGE_DATA_STATUS_CAPTURED,
+                CardSyncConstants.CHALLENGE_DATA_STATUS_PARTIAL,
+                region, language, "%" + keyword + "%", dataStatus, offset, limit);
     }
 
     /**
@@ -207,19 +188,7 @@ public class ChallengeRepository {
      * @return 活动总数
      */
     public long countEvents(String region, String language, String keyword, String dataStatus) {
-        if (dataStatus == null) {
-            String sql = "SELECT COUNT(DISTINCT e.id) FROM challenge_event e "
-                    + "LEFT JOIN challenge_stage s ON s.event_record_id=e.id "
-                    + "LEFT JOIN challenge_map m ON m.stage_record_id=s.id AND m.source_present=1 "
-                    + "WHERE e.region=? AND e.language=? AND e.source_present=1 AND e.event_name LIKE ?";
-            return jdbcTemplate.queryForObject(sql, Long.class, region, language, "%" + keyword + "%");
-        }
-        String sql = "SELECT COUNT(*) FROM (SELECT e.id FROM challenge_event e "
-                + "LEFT JOIN challenge_stage s ON s.event_record_id=e.id "
-                + "LEFT JOIN challenge_map m ON m.stage_record_id=s.id AND m.source_present=1 "
-                + "WHERE e.region=? AND e.language=? AND e.source_present=1 AND e.event_name LIKE ? "
-                + "GROUP BY e.id HAVING SUM(CASE WHEN m.data_status=? THEN 1 ELSE 0 END)>0) filtered_events";
-        return jdbcTemplate.queryForObject(sql, Long.class, region, language, "%" + keyword + "%", dataStatus);
+        return challengeMapper.countEvents(region, language, "%" + keyword + "%", dataStatus);
     }
 
     /**
@@ -231,25 +200,16 @@ public class ChallengeRepository {
      * @return 活动和关卡地图目录
      */
     public Map<String, Object> getEventDetail(String region, String language, long eventId) {
-        Map<String, Object> event = jdbcTemplate.queryForMap(
-                "SELECT event_id AS eventId, event_name AS eventName, release_time AS releaseTime, " +
-                        "latest_stage_time AS latestStageTime, stage_count AS stageCount " +
-                        "FROM challenge_event WHERE region = ? AND language = ? AND event_id = ?",
-                region, language, eventId);
-        List<Map<String, Object>> stages = jdbcTemplate.queryForList(
-                "SELECT stage_id AS stageId, stage_name AS stageName, display_order AS displayOrder " +
-                        "FROM challenge_stage WHERE event_record_id = (SELECT id FROM challenge_event " +
-                        "WHERE region=? AND language=? AND event_id=?) AND source_present=1 ORDER BY display_order",
-                region, language, eventId);
+        Map<String, Object> rawEvent = challengeMapper.selectEventDetail(region, language, eventId);
+        if (rawEvent == null) {
+            throw new EmptyResultDataAccessException(1);
+        }
+        Map<String, Object> event = new LinkedHashMap<>(rawEvent);
+        List<Map<String, Object>> stages = mutableMapList(
+                challengeMapper.selectStagesByEvent(region, language, eventId));
         for (Map<String, Object> stage : stages) {
-            stage.put("maps", jdbcTemplate.queryForList(
-                    "SELECT map_id AS mapId, difficulty_name AS difficultyName, act, display_order AS displayOrder, " +
-                            "capture_status AS captureStatus, data_status AS dataStatus, last_sync_status AS lastSyncStatus, " +
-                            "source_available AS sourceAvailable, source_partial AS sourcePartial, synced_time AS syncedTime, " +
-                            "last_checked_at AS lastCheckedAt, last_error AS lastError FROM challenge_map " +
-                            "WHERE stage_record_id=(SELECT id FROM challenge_stage WHERE region=? AND language=? AND stage_id=?) " +
-                            "AND source_present=1 ORDER BY display_order",
-                    region, language, stage.get("stageId")));
+            stage.put("maps", mutableMapList(
+                    challengeMapper.selectMapsByStage(region, language, stage.get("stageId"))));
         }
         event.put("stages", stages);
         return event;
@@ -264,31 +224,23 @@ public class ChallengeRepository {
      * @return 地图详情及状态
      */
     public Map<String, Object> getMapDetail(String region, String language, long mapId) {
-        Map<String, Object> map = jdbcTemplate.queryForMap(
-                "SELECT map_id AS mapId, difficulty_name AS difficultyName, act, data_status AS dataStatus, " +
-                        "capture_status AS captureStatus, last_sync_status AS lastSyncStatus, source_partial AS sourcePartial, " +
-                        "phase_grouping_confirmed AS phaseGroupingConfirmed, display_type AS displayType, " +
-                        "synced_time AS syncedTime, last_error AS lastError, id AS mapRecordId " +
-                        "FROM challenge_map WHERE region = ? AND language = ? AND map_id = ?",
-                region, language, mapId);
-        List<Map<String, Object>> battles = jdbcTemplate.queryForList(
-                "SELECT battle_number AS battleNumber, space, boss_flag AS bossFlag, id " +
-                        "FROM challenge_battle WHERE map_record_id = (SELECT id FROM challenge_map WHERE region=? AND language=? AND map_id=?) " +
-                        "ORDER BY battle_index", region, language, mapId);
+        Map<String, Object> rawMap = challengeMapper.selectMapDetail(region, language, mapId);
+        if (rawMap == null) {
+            throw new EmptyResultDataAccessException(1);
+        }
+        Map<String, Object> map = new LinkedHashMap<>(rawMap);
+        List<Map<String, Object>> battles = mutableMapList(
+                challengeMapper.selectBattlesByMap(region, language, mapId));
         for (Map<String, Object> battle : battles) {
-            List<Map<String, Object>> phases = jdbcTemplate.queryForList(
-                    "SELECT phase_number AS phaseNumber, comment, id FROM challenge_phase WHERE battle_record_id = ? ORDER BY phase_index", battle.get("id"));
+            List<Map<String, Object>> phases = mutableMapList(
+                    challengeMapper.selectPhasesByBattle(battle.get("id")));
             for (Map<String, Object> phase : phases) {
-                phase.put("enemies", jdbcTemplate.queryForList(
-                        "SELECT enemy_id AS id, enemy_name AS name, rarity, element, hp_value AS hp, atk_value AS atk, " +
-                                "def_value AS def, damage_reduction AS dr, max_attacks AS max_attacks, " +
-                                "base_sa_weight_share AS base_sa_chance, thumbnail, skill_definitions AS skills, " +
-                                "round_skill, super_attacks AS attacks, ai_rules AS ai " +
-                                "FROM challenge_enemy WHERE phase_record_id = ? ORDER BY enemy_index", phase.get("id")));
-                for (Map<String, Object> enemy : mapList(phase.get("enemies"))) {
-                    enemy.replaceAll((key, value) -> value instanceof String text && isJsonColumn(key)
-                            ? JsonUtils.json2Object(text, Object.class) : value);
+                List<Map<String, Object>> enemies = mutableMapList(
+                        challengeMapper.selectEnemiesByPhase(phase.get("id")));
+                for (Map<String, Object> enemy : enemies) {
+                    enemy.replaceAll(this::decodeJsonColumn);
                 }
+                phase.put("enemies", enemies);
                 phase.remove("id");
             }
             battle.remove("id");
@@ -304,33 +256,33 @@ public class ChallengeRepository {
      */
     private String findOrCreateEvent(String region, String language, Map<String, Object> event,
                                      Map<String, Object> source, long eventId) {
-        String id = findId("challenge_event", "event_id", region, language, eventId);
+        String id = challengeMapper.selectEventRecordId(region, language, eventId);
         if (id == null) {
             id = UUID.randomUUID().toString();
         }
-        jdbcTemplate.update("""
-                INSERT INTO challenge_event
-                (id, region, language, event_id, event_name, group_id, source_present, category_id,
-                stage_count, captured_stages, release_time, latest_stage_time, order_by_time, release_date_status,
-                source_updated_text, banner_list, banner_top, source_hash, source_payload, synced_time)
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP())
-                ON DUPLICATE KEY UPDATE event_name=VALUES(event_name), group_id=VALUES(group_id),
-                category_id=VALUES(category_id), stage_count=VALUES(stage_count), captured_stages=VALUES(captured_stages),
-                release_date_status=VALUES(release_date_status), source_updated_text=VALUES(source_updated_text),
-                banner_list=VALUES(banner_list), banner_top=VALUES(banner_top), source_payload=VALUES(source_payload),
-                release_time=VALUES(release_time), latest_stage_time=VALUES(latest_stage_time),
-                order_by_time=VALUES(order_by_time), source_hash=VALUES(source_hash),
-                synced_time=UTC_TIMESTAMP(), source_present=1
-                """, id, region, language, eventId, stringValue(source.getOrDefault("name", event.get("name"))),
-                intValue(source.getOrDefault("group", event.get("group"))), intValue(source.get("category")),
-                intValue(source.get("stage_count")), intValue(source.get("captured_stages")),
-                dateTime(source.get("release_at")), dateTime(source.get("latest_stage_at")),
-                latestDateTime(dateTime(source.get("release_at")), dateTime(source.get("latest_stage_at"))),
-                stringValue(source.get("release_date_status")), stringValue(source.get("updated")),
-                stringValue(source.get("banner_list")), stringValue(source.get("banner_top")),
-                JsonUtils.sourceHash(JsonUtils.object2Json(source)),
-                json(without(source, "stages")));
-        return findId("challenge_event", "event_id", region, language, eventId);
+        Timestamp releaseTime = dateTime(source.get("release_at"));
+        Timestamp latestStageTime = dateTime(source.get("latest_stage_at"));
+        Map<String, Object> params = new HashMap<>();
+        params.put("id", id);
+        params.put("region", region);
+        params.put("language", language);
+        params.put("eventId", eventId);
+        params.put("eventName", stringValue(source.getOrDefault("name", event.get("name"))));
+        params.put("groupId", intValue(source.getOrDefault("group", event.get("group"))));
+        params.put("categoryId", intValue(source.get("category")));
+        params.put("stageCount", intValue(source.get("stage_count")));
+        params.put("capturedStages", intValue(source.get("captured_stages")));
+        params.put("releaseTime", releaseTime);
+        params.put("latestStageTime", latestStageTime);
+        params.put("orderByTime", latestDateTime(releaseTime, latestStageTime));
+        params.put("releaseDateStatus", stringValue(source.get("release_date_status")));
+        params.put("sourceUpdatedText", stringValue(source.get("updated")));
+        params.put("bannerList", stringValue(source.get("banner_list")));
+        params.put("bannerTop", stringValue(source.get("banner_top")));
+        params.put("sourceHash", JsonUtils.sourceHash(JsonUtils.object2Json(source)));
+        params.put("sourcePayload", json(without(source, "stages")));
+        challengeMapper.upsertEvent(params);
+        return challengeMapper.selectEventRecordId(region, language, eventId);
     }
 
     /**
@@ -339,23 +291,23 @@ public class ChallengeRepository {
     private String saveStage(String region, String language, String eventRecordId,
                              Map<String, Object> stage, int index) {
         long stageId = longValue(stage.get("id"));
-        String id = findId("challenge_stage", "stage_id", region, language, stageId);
+        String id = challengeMapper.selectStageRecordId(region, language, stageId);
         if (id == null) {
             id = UUID.randomUUID().toString();
         }
-        jdbcTemplate.update("""
-                INSERT INTO challenge_stage
-                (id, event_record_id, region, language, stage_id, stage_name, display_order, source_present,
-                release_time, release_date_status, attributes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-                ON DUPLICATE KEY UPDATE event_record_id=VALUES(event_record_id), stage_name=VALUES(stage_name),
-                display_order=VALUES(display_order), source_present=1, release_time=VALUES(release_time),
-                release_date_status=VALUES(release_date_status),
-                attributes=VALUES(attributes)
-                """, id, eventRecordId, region, language, stageId, stringValue(stage.get("name")), index,
-                dateTime(stage.get("release_at")), stringValue(stage.get("release_date_status")),
-                json(without(stage, "maps")));
-        return findId("challenge_stage", "stage_id", region, language, stageId);
+        Map<String, Object> params = new HashMap<>();
+        params.put("id", id);
+        params.put("eventRecordId", eventRecordId);
+        params.put("region", region);
+        params.put("language", language);
+        params.put("stageId", stageId);
+        params.put("stageName", stringValue(stage.get("name")));
+        params.put("displayOrder", index);
+        params.put("releaseTime", dateTime(stage.get("release_at")));
+        params.put("releaseDateStatus", stringValue(stage.get("release_date_status")));
+        params.put("attributes", json(without(stage, "maps")));
+        challengeMapper.upsertStage(params);
+        return challengeMapper.selectStageRecordId(region, language, stageId);
     }
 
     /**
@@ -364,24 +316,25 @@ public class ChallengeRepository {
     private String saveMapDirectory(String region, String language, String stageRecordId,
                                     Map<String, Object> source, int index) {
         long mapId = longValue(source.get("id"));
-        String id = findId("challenge_map", "map_id", region, language, mapId);
+        String id = challengeMapper.selectMapRecordId(region, language, mapId);
         if (id == null) {
             id = UUID.randomUUID().toString();
         }
-        jdbcTemplate.update("""
-                INSERT INTO challenge_map
-                (id, stage_record_id, region, language, map_id, difficulty, difficulty_name, act,
-                display_order, source_present, release_time, release_date_status, enemy_data_flag)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-                ON DUPLICATE KEY UPDATE stage_record_id=VALUES(stage_record_id), difficulty=VALUES(difficulty),
-                difficulty_name=VALUES(difficulty_name), act=VALUES(act), display_order=VALUES(display_order),
-                source_present=1, release_time=VALUES(release_time),
-                release_date_status=VALUES(release_date_status), enemy_data_flag=VALUES(enemy_data_flag)
-                """, id, stageRecordId, region, language, mapId, intValue(source.get("difficulty")),
-                stringValue(source.get("difficulty_name")), intValue(source.get("act")), index,
-                dateTime(source.get("release_at")), stringValue(source.get("release_date_status")),
-                booleanValue(source.get("enemy_data")));
-        return findId("challenge_map", "map_id", region, language, mapId);
+        Map<String, Object> params = new HashMap<>();
+        params.put("id", id);
+        params.put("stageRecordId", stageRecordId);
+        params.put("region", region);
+        params.put("language", language);
+        params.put("mapId", mapId);
+        params.put("difficulty", intValue(source.get("difficulty")));
+        params.put("difficultyName", stringValue(source.get("difficulty_name")));
+        params.put("act", intValue(source.get("act")));
+        params.put("displayOrder", index);
+        params.put("releaseTime", dateTime(source.get("release_at")));
+        params.put("releaseDateStatus", stringValue(source.get("release_date_status")));
+        params.put("enemyDataFlag", booleanValue(source.get("enemy_data")));
+        challengeMapper.upsertMapDirectory(params);
+        return challengeMapper.selectMapRecordId(region, language, mapId);
     }
 
     /**
@@ -389,11 +342,14 @@ public class ChallengeRepository {
      */
     private void savePhase(String battleRecordId, int phaseIndex, Map<String, Object> phase) {
         String phaseRecordId = UUID.randomUUID().toString();
-        jdbcTemplate.update("""
-                INSERT INTO challenge_phase (id, battle_record_id, phase_index, phase_number, comment, attributes)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """, phaseRecordId, battleRecordId, phaseIndex, intValue(phase.get("number")),
-                stringValue(phase.get("comment")), json(without(phase, "enemies")));
+        Map<String, Object> phaseParams = new HashMap<>();
+        phaseParams.put("id", phaseRecordId);
+        phaseParams.put("battleRecordId", battleRecordId);
+        phaseParams.put("phaseIndex", phaseIndex);
+        phaseParams.put("phaseNumber", intValue(phase.get("number")));
+        phaseParams.put("comment", stringValue(phase.get("comment")));
+        phaseParams.put("attributes", json(without(phase, "enemies")));
+        challengeMapper.insertPhase(phaseParams);
         List<Object> enemies = listValue(phase.get("enemies"));
         for (int enemyIndex = 0; enemyIndex < enemies.size(); enemyIndex++) {
             saveEnemy(phaseRecordId, enemyIndex, mapValue(enemies.get(enemyIndex)));
@@ -404,45 +360,43 @@ public class ChallengeRepository {
      * 保存敌人出场的基础属性及完整技能、攻击和 AI JSON。
      */
     private void saveEnemy(String phaseRecordId, int index, Map<String, Object> enemy) {
-        jdbcTemplate.update("""
-                INSERT INTO challenge_enemy
-                (id, phase_record_id, enemy_index, enemy_id, enemy_name, rarity, element, resource_id,
-                thumbnail, hp_value, atk_value, def_value, damage_reduction, conditional_dr, max_attacks,
-                base_sa_weight_share, super_only_finish, required_flag, available_flag, skill_definitions,
-                round_skill, super_attacks, ai_rules, attributes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, UUID.randomUUID().toString(), phaseRecordId, index, longObject(enemy.get("id")),
-                stringValue(enemy.get("name")), intValue(enemy.get("rarity")), intValue(enemy.get("element")),
-                longObject(enemy.get("resource_id")), stringValue(enemy.get("thumbnail")), longObject(enemy.get("hp")),
-                longObject(enemy.get("atk")), longObject(enemy.get("def")), enemy.get("dr"),
-                booleanValue(enemy.get("conditional_dr")), intValue(enemy.get("max_attacks")), enemy.get("base_sa_chance"),
-                booleanValue(enemy.get("super_only_finish")), booleanValue(enemy.get("required")),
-                booleanValue(enemy.get("available")), json(enemy.get("skills")), json(enemy.get("round_skill")),
-                json(enemy.get("attacks")), json(enemy.get("ai")), json(without(enemy, "skills", "round_skill", "attacks", "ai")));
+        Map<String, Object> params = new HashMap<>();
+        params.put("id", UUID.randomUUID().toString());
+        params.put("phaseRecordId", phaseRecordId);
+        params.put("enemyIndex", index);
+        params.put("enemyId", longObject(enemy.get("id")));
+        params.put("enemyName", stringValue(enemy.get("name")));
+        params.put("rarity", intValue(enemy.get("rarity")));
+        params.put("element", intValue(enemy.get("element")));
+        params.put("resourceId", longObject(enemy.get("resource_id")));
+        params.put("thumbnail", stringValue(enemy.get("thumbnail")));
+        params.put("hpValue", longObject(enemy.get("hp")));
+        params.put("atkValue", longObject(enemy.get("atk")));
+        params.put("defValue", longObject(enemy.get("def")));
+        params.put("damageReduction", enemy.get("dr"));
+        params.put("conditionalDr", booleanValue(enemy.get("conditional_dr")));
+        params.put("maxAttacks", intValue(enemy.get("max_attacks")));
+        params.put("baseSaWeightShare", enemy.get("base_sa_chance"));
+        params.put("superOnlyFinish", booleanValue(enemy.get("super_only_finish")));
+        params.put("requiredFlag", booleanValue(enemy.get("required")));
+        params.put("availableFlag", booleanValue(enemy.get("available")));
+        params.put("skillDefinitions", json(enemy.get("skills")));
+        params.put("roundSkill", json(enemy.get("round_skill")));
+        params.put("superAttacks", json(enemy.get("attacks")));
+        params.put("aiRules", json(enemy.get("ai")));
+        params.put("attributes", json(without(enemy, "skills", "round_skill", "attacks", "ai")));
+        challengeMapper.insertEnemy(params);
     }
 
     /**
-     * 按安全的内部表名查询源业务键对应的本地主键。
-     */
-    private String findId(String table, String sourceIdColumn, String region,
-                          String language, long sourceId) {
-        List<String> ids = jdbcTemplate.queryForList(
-                "SELECT id FROM " + table + " WHERE region = ? AND language = ? AND " + sourceIdColumn + " = ?",
-                String.class, region, language, sourceId);
-        return ids.isEmpty() ? null : ids.getFirst();
-    }
-
-    /**
-     * 按唯一键查找地图本地主键；不存在时返回业务错误。
+     * 按唯一键查找地图本地主键；不存在时返回状态异常。
      */
     private String findMapId(String region, String language, long mapId) {
-        List<String> ids = jdbcTemplate.queryForList(
-                "SELECT id FROM challenge_map WHERE region = ? AND language = ? AND map_id = ?",
-                String.class, region, language, mapId);
-        if (ids.isEmpty()) {
+        String id = challengeMapper.selectMapRecordId(region, language, mapId);
+        if (id == null) {
             throw new IllegalStateException("Challenge map directory is missing, mapId=" + mapId);
         }
-        return ids.getFirst();
+        return id;
     }
 
     /**
@@ -534,17 +488,33 @@ public class ChallengeRepository {
     }
 
     /**
-     * 将 JDBC 查询结果转换为可修改的字段映射列表。
+     * 将查询结果列表包装为可修改的有序映射列表。
      */
-    private List<Map<String, Object>> mapList(Object value) {
-        if (!(value instanceof List<?> values)) {
-            return List.of();
+    private List<Map<String, Object>> mutableMapList(List<Map<String, Object>> rows) {
+        if (rows == null || rows.isEmpty()) {
+            return new ArrayList<>();
         }
-        List<Map<String, Object>> result = new ArrayList<>();
-        for (Object item : values) {
-            result.add(mapValue(item));
+        List<Map<String, Object>> result = new ArrayList<>(rows.size());
+        for (Map<String, Object> row : rows) {
+            result.add(row == null ? new LinkedHashMap<>() : new LinkedHashMap<>(row));
         }
         return result;
+    }
+
+    /**
+     * 反序列化地图敌人中的 JSON 列，兼容 MySQL 字符串与字节数组返回形式。
+     **/
+    private Object decodeJsonColumn(String key, Object value) {
+        if (!isJsonColumn(key) || value == null) {
+            return value;
+        }
+        if (value instanceof String text) {
+            return JsonUtils.json2Object(text, Object.class);
+        }
+        if (value instanceof byte[] bytes) {
+            return JsonUtils.json2Object(new String(bytes, StandardCharsets.UTF_8), Object.class);
+        }
+        return value;
     }
 
     /**
@@ -565,7 +535,6 @@ public class ChallengeRepository {
     /**
      * 将可选对象值转换为字段映射。
      */
-    @SuppressWarnings("unchecked")
     private Map<String, Object> mapValue(Object value) {
         if (!(value instanceof Map<?, ?> values)) {
             return Map.of();

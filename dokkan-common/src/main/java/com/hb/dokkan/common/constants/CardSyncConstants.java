@@ -401,6 +401,21 @@ public final class CardSyncConstants {
     public static final int SYNC_PROGRESS_FINAL_CHECK = 98;
 
     /**
+     * Artwork URL 回填任务标识，与常规 sync-start 类型分开。
+     **/
+    public static final String ARTWORK_URL_BACKFILL_JOB_TYPE = "artwork-backfill";
+
+    /**
+     * Artwork URL 回填请求批次大小，每批统一批量写入 MySQL 与 ES。
+     **/
+    public static final int ARTWORK_URL_BACKFILL_BATCH_SIZE = 50;
+
+    /**
+     * Artwork URL 回填批次内最大并发抓取数，复用虚拟线程重叠网络 RTT，同时仍受共享限速器约束。
+     **/
+    public static final int ARTWORK_URL_BACKFILL_MAX_CONCURRENCY = 8;
+
+    /**
      * 同步类型：MySQL 增量同步。
      **/
     public static final String SYNC_TYPE_MYSQL = "mysql";

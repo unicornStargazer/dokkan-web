@@ -17,7 +17,11 @@ import com.hb.dokkan.service.storage.CardIconStorageService;
 import jakarta.annotation.Resource;
 import org.springframework.stereotype.Component;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Semaphore;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -27,6 +31,21 @@ import java.util.stream.Collectors;
  **/
 @Component
 public class EsCardSyncHelper {
+    /**
+     * 卡片文档组装最多并行执行的数据库查询任务数。
+     **/
+    private static final int MAX_PARALLEL_READS = 4;
+
+    /**
+     * 限制多次并发组装同时占用的查询连接，保护较小的 Hikari 连接池。
+     **/
+    private final Semaphore readPermits = new Semaphore(MAX_PARALLEL_READS);
+
+    /**
+     * 使用项目已有虚拟线程执行阻塞式 MyBatis 查询，避免同步任务线程等待子查询。
+     **/
+    @Resource(name = "dokkanExecutor")
+    private Executor dokkanExecutor;
     /**
      * 卡片状态表访问仓储。
      **/
@@ -81,15 +100,31 @@ public class EsCardSyncHelper {
             return List.of();
         }
         List<Long> ids = cards.stream().map(CardPO::getCardId).toList();
-        Map<Long, List<CardStatePO>> states = stateRepository.queryByCardIds(ids).stream().collect(Collectors.groupingBy(CardStatePO::getCardId));
-        Map<Long, List<CardSkillPO>> skills = skillRepository.queryByCardIds(ids).stream().collect(Collectors.groupingBy(CardSkillPO::getCardId));
-        List<CardCategoryRelPO> categoryRelations = categoryRelRepository.queryByCardIds(ids);
-        List<CardLinkRelPO> linkRelations = linkRelRepository.queryByCardIds(ids);
-        Map<Long, String> categoryNames = categoryRepository.list().stream().collect(Collectors.toMap(DokkanCategoryPO::getCategoryId,
-                row -> Objects.toString(row.getCategoryName(), CardSyncConstants.EMPTY_TEXT), (left, right) -> left));
-        Map<Long, String> linkNames = linkRepository.list().stream().collect(Collectors.toMap(DokkanLinkPO::getLinkId,
-                row -> Objects.toString(row.getLinkName(), CardSyncConstants.EMPTY_TEXT), (left, right) -> left));
-        Map<Long, List<CardPO>> forms = cardRepository.lambdaQuery().in(CardPO::getBaseCardId, ids).list().stream()
+        CompletableFuture<List<CardStatePO>> statesFuture = submitRead(() -> stateRepository.queryByCardIds(ids));
+        CompletableFuture<List<CardSkillPO>> skillsFuture = submitRead(() -> skillRepository.queryByCardIds(ids));
+        CompletableFuture<List<CardCategoryRelPO>> categoryRelationsFuture = submitRead(
+                () -> categoryRelRepository.queryByCardIds(ids));
+        CompletableFuture<List<CardLinkRelPO>> linkRelationsFuture = submitRead(
+                () -> linkRelRepository.queryByCardIds(ids));
+        CompletableFuture<List<DokkanCategoryPO>> categoriesFuture = submitRead(categoryRepository::list);
+        CompletableFuture<List<DokkanLinkPO>> linksFuture = submitRead(linkRepository::list);
+        CompletableFuture<List<CardPO>> formsFuture = submitRead(
+                () -> cardRepository.lambdaQuery().in(CardPO::getBaseCardId, ids).list());
+        CompletableFuture.allOf(statesFuture, skillsFuture, categoryRelationsFuture, linkRelationsFuture,
+                categoriesFuture, linksFuture, formsFuture).join();
+        Map<Long, List<CardStatePO>> states = statesFuture.join().stream()
+                .collect(Collectors.groupingBy(CardStatePO::getCardId));
+        Map<Long, List<CardSkillPO>> skills = skillsFuture.join().stream()
+                .collect(Collectors.groupingBy(CardSkillPO::getCardId));
+        List<CardCategoryRelPO> categoryRelations = categoryRelationsFuture.join();
+        List<CardLinkRelPO> linkRelations = linkRelationsFuture.join();
+        Map<Long, String> categoryNames = categoriesFuture.join().stream()
+                .collect(Collectors.toMap(DokkanCategoryPO::getCategoryId,
+                        row -> Objects.toString(row.getCategoryName(), CardSyncConstants.EMPTY_TEXT), (left, right) -> left));
+        Map<Long, String> linkNames = linksFuture.join().stream()
+                .collect(Collectors.toMap(DokkanLinkPO::getLinkId,
+                        row -> Objects.toString(row.getLinkName(), CardSyncConstants.EMPTY_TEXT), (left, right) -> left));
+        Map<Long, List<CardPO>> forms = formsFuture.join().stream()
                 .collect(Collectors.groupingBy(CardPO::getBaseCardId));
         Map<Long, List<CardCategoryRelPO>> categoryByCard = categoryRelations.stream().collect(Collectors.groupingBy(CardCategoryRelPO::getCardId));
         Map<Long, List<CardLinkRelPO>> linkByCard = linkRelations.stream().collect(Collectors.groupingBy(CardLinkRelPO::getCardId));
@@ -112,6 +147,42 @@ public class EsCardSyncHelper {
             documents.add(document);
         }
         return documents;
+    }
+
+    /**
+     * 提交一项只读查询，最多允许四项查询同时占用数据库连接。
+     **/
+    private <T> CompletableFuture<T> submitRead(Supplier<T> query) {
+        acquireReadPermit();
+        try {
+            return CompletableFuture.supplyAsync(() -> executeRead(query), dokkanExecutor);
+        } catch (RuntimeException exception) {
+            readPermits.release();
+            throw exception;
+        }
+    }
+
+    /**
+     * 等待有界查询名额；线程中断时保留中断状态并终止本次组装。
+     **/
+    private void acquireReadPermit() {
+        try {
+            readPermits.acquire();
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting to query card data", exception);
+        }
+    }
+
+    /**
+     * 执行只读查询，并在完成或失败后归还并发查询名额。
+     **/
+    private <T> T executeRead(Supplier<T> query) {
+        try {
+            return query.get();
+        } finally {
+            readPermits.release();
+        }
     }
 
     /**

@@ -109,6 +109,19 @@ public class DokkanDataDelegate {
     }
 
     /**
+     * 启动 artwork 单字段回填后台任务。
+     **/
+    public DokkanResponse<String> startArtworkBackfill() {
+        try {
+            return DokkanResponse.<String>builder()
+                    .withModel(syncProgressService.startArtworkBackfill()).success();
+        } catch (Exception exception) {
+            log.error("Artwork URL backfill start failed", exception);
+            return DokkanResponse.<String>builder().fail();
+        }
+    }
+
+    /**
      * 查询同步任务进度，任务不存在时返回参数错误。
      **/
     public DokkanResponse<SyncProgressResponse> syncProgress(String jobId) {

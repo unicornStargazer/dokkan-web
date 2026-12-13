@@ -3,7 +3,12 @@ package com.hb.dokkan.infrastructure.es.card;
 import co.elastic.clients.elasticsearch.ElasticsearchClient;
 import co.elastic.clients.elasticsearch.core.BulkRequest;
 import co.elastic.clients.elasticsearch.core.BulkResponse;
+import co.elastic.clients.elasticsearch.core.MgetResponse;
+import co.elastic.clients.elasticsearch.core.bulk.BulkResponseItem;
+import co.elastic.clients.elasticsearch.core.mget.MultiGetResponseItem;
 import co.elastic.clients.elasticsearch._types.Refresh;
+import co.elastic.clients.elasticsearch._types.mapping.Property;
+import co.elastic.clients.elasticsearch.indices.PutMappingResponse;
 import com.hb.dokkan.common.constants.ExceptionErrorCode;
 import com.hb.dokkan.common.exception.domain.DokkanBizException;
 import com.hb.dokkan.common.domain.dto.cards.CardQueryConditionDTO;
@@ -12,6 +17,7 @@ import com.hb.dokkan.common.utils.CollectionUtils;
 import com.hb.dokkan.common.utils.MapUtils;
 import com.hb.dokkan.common.utils.StringUtils;
 import com.hb.dokkan.infrastructure.es.card.mapper.DokkanEsCardMapper;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import lombok.extern.slf4j.Slf4j;
 import org.dromara.easyes.core.biz.EsPageInfo;
@@ -19,11 +25,15 @@ import org.dromara.easyes.core.conditions.select.LambdaEsQueryWrapper;
 import org.dromara.easyes.core.kernel.EsWrappers;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.io.IOException;
 
 /**
@@ -80,6 +90,123 @@ public class DokkanEsCardRepository {
     }
 
     /**
+     * 在现有索引上添加 artwork_url keyword mapping，不删除或重建索引。
+     **/
+    public void ensureArtworkUrlMapping() {
+        try {
+            PutMappingResponse response = elasticsearchClient.indices().putMapping(request -> request
+                    .index(DokkanEsCardMapper.INDEX_NAME)
+                    .properties("artwork_url", Property.of(property -> property.keyword(keyword -> keyword))));
+            if (!Boolean.TRUE.equals(response.acknowledged())) {
+                throw new DokkanBizException(ExceptionErrorCode.CREATE_INDEX_ERROR);
+            }
+        } catch (IOException exception) {
+            throw new DokkanBizException(ExceptionErrorCode.CREATE_INDEX_ERROR, exception);
+        }
+    }
+
+    /**
+     * 批量查询 ES 中已存在但仍缺少 artwork_url 的卡片 ID；已有原画或 ES 尚无文档的卡直接跳过，实现 ES 层幂等回填。
+     **/
+    @SuppressWarnings("rawtypes")
+    public Set<Long> findCardIdsMissingArtworkUrl(Collection<Long> cardIds) {
+        if (cardIds == null || cardIds.isEmpty()) {
+            return Set.of();
+        }
+        List<String> ids = cardIds.stream().filter(Objects::nonNull).map(String::valueOf).distinct().toList();
+        if (ids.isEmpty()) {
+            return Set.of();
+        }
+        try {
+            MgetResponse<Map> response = elasticsearchClient.mget(request -> request
+                    .index(DokkanEsCardMapper.INDEX_NAME)
+                    .ids(ids)
+                    .sourceIncludes("artwork_url"), Map.class);
+            Set<Long> missing = new LinkedHashSet<>();
+            List<String> notFoundIds = new ArrayList<>();
+            for (MultiGetResponseItem<Map> item : response.docs()) {
+                if (!item.isResult()) {
+                    continue;
+                }
+                var result = item.result();
+                if (!result.found()) {
+                    notFoundIds.add(result.id());
+                    continue;
+                }
+                Map<?, ?> source = result.source();
+                Object artworkUrl = source == null ? null : source.get("artwork_url");
+                if (!(artworkUrl instanceof String text) || StringUtils.isBlank(text)) {
+                    missing.add(Long.valueOf(result.id()));
+                }
+            }
+            if (!notFoundIds.isEmpty()) {
+                log.warn("ES artwork URL check skipped missing documents, cardIds={}", notFoundIds);
+            }
+            return missing;
+        } catch (IOException exception) {
+            log.error("ES artwork URL existence check failed, cardIds={}", cardIds, exception);
+            throw new DokkanBizException(ExceptionErrorCode.INSERT_PARAM_ERROR, exception);
+        }
+    }
+
+    /**
+     * 仅局部更新 artwork URL；不替换卡片详情里的其他字段，也不重建索引。
+     * ES 中尚不存在的文档（404）会跳过并记录告警，避免打断整批回填。
+     **/
+    public int updateArtworkUrls(Map<Long, String> artworkUrls) {
+        if (artworkUrls == null || artworkUrls.isEmpty()) {
+            return 0;
+        }
+        BulkRequest.Builder request = new BulkRequest.Builder();
+        artworkUrls.forEach((cardId, artworkUrl) -> {
+            Map<String, Object> partialDocument = new HashMap<>();
+            partialDocument.put("artwork_url", artworkUrl);
+            request.operations(operation -> operation.update(update -> update
+                    .index(DokkanEsCardMapper.INDEX_NAME).id(cardId.toString())
+                    .action(action -> action.doc(partialDocument))));
+        });
+        try {
+            BulkResponse response = elasticsearchClient.bulk(request.build());
+            return resolveArtworkBulkResult(response, artworkUrls);
+        } catch (IOException exception) {
+            log.error("ES artwork URL update failed, cardIds={}", artworkUrls.keySet(), exception);
+            throw new DokkanBizException(ExceptionErrorCode.INSERT_PARAM_ERROR, exception);
+        }
+    }
+
+    /**
+     * 解析局部更新回包：2xx 计入成功，404 视为 ES 尚无该卡文档并告警跳过，其余错误按失败抛出。
+     **/
+    private int resolveArtworkBulkResult(BulkResponse response, Map<Long, String> artworkUrls) {
+        if (response.items().size() != artworkUrls.size()) {
+            log.error("ES artwork URL update item count mismatch, expected={}, actual={}, cardIds={}",
+                    artworkUrls.size(), response.items().size(), artworkUrls.keySet());
+            throw new DokkanBizException(ExceptionErrorCode.INSERT_PARAM_ERROR);
+        }
+        int updated = 0;
+        List<String> missingIds = new ArrayList<>();
+        boolean hasHardFailure = false;
+        for (BulkResponseItem item : response.items()) {
+            if (item.error() == null && HttpStatusCode.valueOf(item.status()).is2xxSuccessful()) {
+                updated++;
+            } else if (item.status() == HttpStatus.NOT_FOUND.value()) {
+                missingIds.add(item.id());
+            } else {
+                hasHardFailure = true;
+            }
+        }
+        if (!missingIds.isEmpty()) {
+            log.warn("ES artwork URL update skipped missing documents, cardIds={}", missingIds);
+        }
+        if (hasHardFailure) {
+            log.error("ES artwork URL update partially failed, cardIds={}, response={}",
+                    artworkUrls.keySet(), response);
+            throw new DokkanBizException(ExceptionErrorCode.INSERT_PARAM_ERROR);
+        }
+        return updated;
+    }
+
+    /**
      * 先检查批次标记及回包数量，再逐项确认写入成功，避免部分失败被忽略。
      **/
     private boolean isSuccessfulBulkResponse(BulkResponse response, int expectedCount) {
@@ -98,6 +225,9 @@ public class DokkanEsCardRepository {
      **/
     public Optional<EsPageInfo<CardEsPO>> queryCardList(CardQueryConditionDTO queryOption) {
         LambdaEsQueryWrapper<CardEsPO> wrapper = EsWrappers.lambdaQuery(CardEsPO.class);
+        wrapper.select("cardId", "cardIcon", "cardName", "title", "type", "propType", "cost", "rarity",
+                "publishTime", "orderByTime", "freeCardFlag", "dokkanFesFlag", "carnivalFlag", "ezaFlag",
+                "superEzaFlag", "categories", "links");
         wrapper
                 .eq(Objects.nonNull(queryOption.getCardId()), CardEsPO::getCardId, queryOption.getCardId())
                 .eq(StringUtils.isNotBlank(queryOption.getType()), CardEsPO::getType, queryOption.getType())

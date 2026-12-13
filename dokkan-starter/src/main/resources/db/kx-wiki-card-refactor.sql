@@ -30,6 +30,7 @@ CREATE TABLE `card` (
   `free_card_flag` tinyint(1) NOT NULL DEFAULT 0,
   `tag_locked` tinyint(1) NOT NULL DEFAULT 0,
   `thumbnail` varchar(512) DEFAULT NULL,
+  `artwork_url` varchar(1024) DEFAULT NULL COMMENT 'KX Wiki card artwork URL',
   `potential` json DEFAULT NULL,
   `source_hash` char(64) DEFAULT NULL,
   `synced_time` datetime DEFAULT NULL,

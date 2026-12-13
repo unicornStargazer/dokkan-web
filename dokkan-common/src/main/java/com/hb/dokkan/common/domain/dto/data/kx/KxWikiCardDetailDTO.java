@@ -57,6 +57,14 @@ public class KxWikiCardDetailDTO implements Serializable {
      **/
     private String thumbnail;
     /**
+     * 源站卡片原画资源。
+     **/
+    private KxWikiArtworkDTO artwork;
+    /**
+     * 旧版源站响应的扁平原画 URL。
+     **/
+    private String artworkUrl;
+    /**
      * 卡片潜力加成预设。
      **/
     private KxWikiPotentialDTO potential;

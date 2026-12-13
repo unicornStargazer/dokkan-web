@@ -18,7 +18,7 @@ public class SyncStartRequest implements Serializable {
     private static final long serialVersionUID = 1L;
 
     /**
-     * 同步类型：mysql、es 或 manual。
+     * 同步类型：mysql、es、manual 或 challenge。
      **/
     private String type;
     /**

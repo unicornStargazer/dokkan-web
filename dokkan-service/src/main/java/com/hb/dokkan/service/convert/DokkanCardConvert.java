@@ -48,7 +48,7 @@ public interface DokkanCardConvert {
     CardQueryConditionDTO convertToEsQueryCondition(CardQueryOptionDTO queryOption);
 
     /**
-     * es卡片列表PO转换为VO
+     * ES 卡片列表 PO 转换为 VO。
      **/
     List<CardListVO> convertToCardListVO(List<CardEsPO> cardEsPOS);
 

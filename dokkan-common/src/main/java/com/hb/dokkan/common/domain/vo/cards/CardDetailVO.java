@@ -32,6 +32,10 @@ public class CardDetailVO implements Serializable {
      **/
     private String cardIcon;
     /**
+     * 卡片原画大图 URL。
+     **/
+    private String artworkUrl;
+    /**
      * 卡片name
      **/
     private String cardName;
