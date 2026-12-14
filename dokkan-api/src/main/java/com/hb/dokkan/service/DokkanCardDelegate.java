@@ -3,6 +3,7 @@ package com.hb.dokkan.service;
 import com.hb.dokkan.common.constants.CardSyncConstants;
 import com.hb.dokkan.common.constants.ExceptionErrorCode;
 import com.hb.dokkan.common.domain.dto.cards.CardQueryOptionDTO;
+import com.hb.dokkan.common.domain.request.cards.CardAliasUpdateRequest;
 import com.hb.dokkan.common.domain.request.cards.CardQueryRequest;
 import com.hb.dokkan.common.domain.request.cards.CardTagBatchRequest;
 import com.hb.dokkan.common.domain.response.base.DokkanResponse;
@@ -92,6 +93,19 @@ public class DokkanCardDelegate {
             throw new DokkanBizException(ExceptionErrorCode.QUERY_PARAM_ERROR);
         }
         return DokkanResponse.<Integer>builder().withModel(cardService.batchUpdateTags(request)).success();
+    }
+
+    /**
+     * 校验并更新单张卡片的社区外号/别名，返回归一化后的别名字符串。
+     **/
+    public DokkanResponse<String> updateAliases(CardAliasUpdateRequest request) {
+        if (request == null || request.getCardId() == null || request.getCardId() <= 0) {
+            throw new DokkanBizException(ExceptionErrorCode.QUERY_PARAM_ERROR);
+        }
+        String updatedAliases = cardService.updateAliases(request);
+        var builder = DokkanResponse.<String>builder();
+        builder.withModel(updatedAliases);
+        return builder.success();
     }
 
     /**

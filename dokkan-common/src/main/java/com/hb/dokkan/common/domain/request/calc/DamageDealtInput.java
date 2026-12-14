@@ -53,6 +53,11 @@ public class DamageDealtInput implements Serializable {
     private BigDecimal counterMultiplier;
 
     /**
+     * 反击次数（仅当 counterMultiplier 非空时生效，默认 1；>1 时按单次反击伤害 × 次数结算总反击伤害）。
+     **/
+    private Integer counterCount = 1;
+
+    /**
      * Dokkan Mode QTE 命中节点数（0 ~ 6，可选）；非空时必定触发暴击并乘对应节点倍率（1.0 ~ 2.1）。
      **/
     private Integer dokkanModeNodes;

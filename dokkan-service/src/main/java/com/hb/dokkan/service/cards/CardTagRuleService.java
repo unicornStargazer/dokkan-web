@@ -17,6 +17,9 @@ public class CardTagRuleService {
         incoming.setCarnivalFlag(existing != null && Boolean.TRUE.equals(existing.getCarnivalFlag()));
         incoming.setFreeCardFlag(existing != null && Boolean.TRUE.equals(existing.getFreeCardFlag()));
         incoming.setTagLocked(existing != null && Boolean.TRUE.equals(existing.getTagLocked()));
+        if (existing != null) {
+            incoming.setAliases(existing.getAliases());
+        }
         if (shouldApplyDokkanFesTag(incoming)) {
             incoming.setDokkanFesFlag(true);
         }

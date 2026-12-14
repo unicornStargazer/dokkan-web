@@ -10,6 +10,7 @@ import com.hb.dokkan.common.domain.response.calc.TurnActionItemVO;
 import com.hb.dokkan.common.domain.response.calc.TurnScenarioSummaryVO;
 import com.hb.dokkan.common.domain.response.calc.TurnSummaryVO;
 import com.hb.dokkan.common.enums.calc.CalcAttackModeEnum;
+import com.hb.dokkan.common.enums.calc.CounterTierEnum;
 import com.hb.dokkan.common.enums.calc.SuperAttackTierEnum;
 import com.hb.dokkan.common.exception.domain.DokkanBizException;
 import com.hb.dokkan.common.utils.StringUtils;
@@ -85,7 +86,9 @@ public final class TurnMultiActionCalculator {
      * 判断请求是否需要生成回合多动汇总。
      **/
     public static boolean shouldComputeTurnSummary(PanelCalcRequest req, CalcAttackModeEnum attackMode) {
-        if (attackMode != CalcAttackModeEnum.SUPER && attackMode != CalcAttackModeEnum.NORMAL) {
+        if (attackMode != CalcAttackModeEnum.SUPER
+                && attackMode != CalcAttackModeEnum.NORMAL
+                && attackMode != CalcAttackModeEnum.COUNTER) {
             return false;
         }
         TurnMultiActionConfig cfg = req.getTurnConfig();
@@ -97,6 +100,7 @@ public final class TurnMultiActionCalculator {
         }
         return Boolean.TRUE.equals(cfg.getIncludeActiveSkillInMaxTurn())
                 || (cfg.getPassiveFollowUps() != null && !cfg.getPassiveFollowUps().isEmpty())
+                || (cfg.getNormalCounterCount() != null && cfg.getNormalCounterCount() > 0)
                 || (cfg.getPotentialAaLevel() != null && cfg.getPotentialAaLevel() > 0)
                 || Boolean.TRUE.equals(cfg.getEffectiveAgainstAllTypes())
                 || isPositive(cfg.getPassiveCritChancePct())
@@ -149,17 +153,33 @@ public final class TurnMultiActionCalculator {
 
         int aaLv = cfg.getPotentialAaLevel() == null ? 0 : Math.max(0, cfg.getPotentialAaLevel());
         BigDecimal aaSingleRate = clampRate(POTENTIAL_STEP.multiply(BigDecimal.valueOf(aaLv)));
+        boolean isCounterPrimary = primaryMode == CalcAttackModeEnum.COUNTER;
+        int rawCounterCount = cfg.getNormalCounterCount() == null ? 0 : Math.max(0, cfg.getNormalCounterCount());
+        int normalCounterCount = isCounterPrimary ? Math.max(1, rawCounterCount) : rawCounterCount;
+        CounterTierEnum counterTier = resolveCounterTier(cfg, req);
 
-        // 精准潜力追击触发概率：首动失败率 * Π(1 - p_i * aaRate)
-        BigDecimal aaFailNormal = ONE.subtract(aaSingleRate);
-        for (FollowUpSlot slot : slots) {
-            aaFailNormal = aaFailNormal.multiply(ONE.subtract(slot.triggerRate.multiply(aaSingleRate)));
+        // 精准潜力追击触发概率：非纯反击时含首动与追击，纯反击时按反击次数独立掷骰
+        BigDecimal aaFailNormal = isCounterPrimary ? ONE : ONE.subtract(aaSingleRate);
+        if (!isCounterPrimary) {
+            for (FollowUpSlot slot : slots) {
+                aaFailNormal = aaFailNormal.multiply(ONE.subtract(slot.triggerRate.multiply(aaSingleRate)));
+            }
+        }
+        if (normalCounterCount > 0 && aaLv > 0) {
+            aaFailNormal = aaFailNormal.multiply(ONE.subtract(aaSingleRate).pow(normalCounterCount));
         }
         BigDecimal aaProbNormal = aaLv == 0 ? ZERO : clampRate(ONE.subtract(aaFailNormal));
 
         boolean includeActiveInMax = Boolean.TRUE.equals(cfg.getIncludeActiveSkillInMaxTurn());
         BigDecimal aaFailWithActive = includeActiveInMax ? aaFailNormal.multiply(ONE.subtract(aaSingleRate)) : aaFailNormal;
         BigDecimal aaProbWithActive = aaLv == 0 ? ZERO : clampRate(ONE.subtract(aaFailWithActive));
+
+        // 纯反击模式（attackMode = COUNTER）：一回合 = 实际反击面板(显示 ATK × 反击倍率) × 反击次数（极限回合可选含主动技）
+        if (isCounterPrimary) {
+            return buildCounterOnlyTurnSummary(req, cfg, normalCounterCount, counterTier, includeActiveInMax,
+                    totalCritRate, expectedFactor, activeExpectedFactor, aaProbNormal, aaProbWithActive,
+                    postActionGuaranteedDef, postActionMaxDef, evaluator);
+        }
 
         // 准备首动与追击必杀基础参数
         boolean primaryIsSuper = primaryMode == CalcAttackModeEnum.SUPER;
@@ -185,26 +205,29 @@ public final class TurnMultiActionCalculator {
         // 常规回合（非主动技回合）：若开启 includeActiveSkillInMaxTurn，常规回合不含该攻击型主动技自带的群体 buff
         boolean regularIncludesActiveBuff = !includeActiveInMax;
 
-        // 1. 保底一回合（仅 100% 必中动作，不含主动技与潜力追击）
+        // 1. 保底一回合（仅 100% 必中动作，含指定次数普攻反击，不含主动技与潜力追击）
+        CounterCapture guaranteedCounter = new CounterCapture();
         TurnScenarioSummaryVO guaranteedTurn = buildGuaranteedTurn(
                 primaryIsSuper, primarySaBasePct, followUpSaBasePct, followUpKi,
                 primaryTempPct, followTempPct, primaryStackPerTurn, followStackPerTurn,
                 initialPriorStackPct, primaryStackPenalty, followStackPenalty,
-                regularIncludesActiveBuff, slots, expectedFactor, postActionGuaranteedDef, evaluator);
+                regularIncludesActiveBuff, slots, normalCounterCount, counterTier, guaranteedCounter,
+                expectedFactor, postActionGuaranteedDef, evaluator);
 
-        // 2. 通常期望一回合（不含主动技，按被动追击概率与潜力追击概率加权）
+        // 2. 通常期望一回合（不含主动技，按被动追击概率与潜力追击概率加权，含指定次数普攻反击）
         TurnScenarioSummaryVO expectedTurn = buildExpectedTurn(
                 primaryIsSuper, primarySaBasePct, followUpSaBasePct, followUpKi,
                 primaryTempPct, followTempPct, primaryStackPerTurn, followStackPerTurn,
                 initialPriorStackPct, primaryStackPenalty, followStackPenalty,
-                regularIncludesActiveBuff, slots, aaProbNormal, expectedFactor, postActionGuaranteedDef, evaluator);
+                regularIncludesActiveBuff, slots, normalCounterCount, counterTier,
+                aaProbNormal, expectedFactor, postActionGuaranteedDef, evaluator);
 
-        // 3. 极限一回合（攻击型主动技 + 首动 + 全部被动追击必杀 + 潜力追击必杀）
+        // 3. 极限一回合（攻击型主动技 + 首动 + 全部被动追击必杀 + 潜力追击必杀 + 指定次数普攻反击）
         TurnScenarioSummaryVO maxTurn = buildMaxTurn(
                 includeActiveInMax, primaryIsSuper, primarySaBasePct, followUpSaBasePct, followUpKi,
                 primaryTempPct, followTempPct, primaryStackPerTurn, followStackPerTurn,
                 initialPriorStackPct, primaryStackPenalty, followStackPenalty,
-                slots, aaLv > 0, expectedFactor, activeExpectedFactor, postActionMaxDef, evaluator);
+                slots, normalCounterCount, counterTier, aaLv > 0, expectedFactor, activeExpectedFactor, postActionMaxDef, evaluator);
 
         return TurnSummaryVO.builder()
                 .totalCritRatePct(totalCritRate.multiply(HUNDRED).setScale(2, RoundingMode.HALF_UP))
@@ -214,6 +237,10 @@ public final class TurnMultiActionCalculator {
                 .guaranteedTurn(guaranteedTurn)
                 .expectedTurn(expectedTurn)
                 .maxTurn(maxTurn)
+                .normalCounterCount(normalCounterCount > 0 ? normalCounterCount : null)
+                .singleCounterDisplayAtk(guaranteedCounter.displayAtk)
+                .singleCounterMultiplier(normalCounterCount > 0 ? counterTier.getMultiplier() : null)
+                .singleCounterEffectiveAtk(guaranteedCounter.effectiveAtk)
                 .build();
     }
 
@@ -230,6 +257,9 @@ public final class TurnMultiActionCalculator {
                                                              BigDecimal followStackPenalty,
                                                              boolean includeActiveBuff,
                                                              List<FollowUpSlot> slots,
+                                                             int normalCounterCount,
+                                                             CounterTierEnum counterTier,
+                                                             CounterCapture counterCapture,
                                                              BigDecimal expectedFactor,
                                                              Long postDef,
                                                              SingleActionEvaluator evaluator) {
@@ -278,8 +308,16 @@ public final class TurnMultiActionCalculator {
             }
         }
 
+        if (normalCounterCount > 0) {
+            appendNormalCounters(actions, order, normalCounterCount, counterTier,
+                    priorTemp, priorStack, includeActiveBuff, expectedFactor, counterCapture, evaluator);
+        }
+
         return summarize("保底一回合（非极限）",
-                "不含主动技、概率追击与潜力追击，仅统计 100% 必中动作",
+                normalCounterCount > 0
+                        ? String.format("不含主动技、概率追击与潜力追击，含 %d 次普攻反击（%s %sx）",
+                        normalCounterCount, counterTier.getDescription(), counterTier.getMultiplier())
+                        : "不含主动技、概率追击与潜力追击，仅统计 100% 必中动作",
                 actions, BigDecimal.valueOf(superCount), postDef);
     }
 
@@ -296,6 +334,8 @@ public final class TurnMultiActionCalculator {
                                                            BigDecimal followStackPenalty,
                                                            boolean includeActiveBuff,
                                                            List<FollowUpSlot> slots,
+                                                           int normalCounterCount,
+                                                           CounterTierEnum counterTier,
                                                            BigDecimal aaProbNormal,
                                                            BigDecimal expectedFactor,
                                                            Long postDef,
@@ -368,8 +408,16 @@ public final class TurnMultiActionCalculator {
             expSuperCount = expSuperCount.add(pAaSuper);
         }
 
+        if (normalCounterCount > 0) {
+            appendNormalCounters(actions, order, normalCounterCount, counterTier,
+                    expTemp, expStack, includeActiveBuff, expectedFactor, null, evaluator);
+        }
+
         return summarize("通常期望一回合（非极限 · APT）",
-                "不含主动技，按被动追击概率、潜力追击概率与暴击率加权期望",
+                normalCounterCount > 0
+                        ? String.format("不含主动技，按追击/潜力/暴击率加权，含 %d 次普攻反击（%s %sx）",
+                        normalCounterCount, counterTier.getDescription(), counterTier.getMultiplier())
+                        : "不含主动技，按被动追击概率、潜力追击概率与暴击率加权期望",
                 actions, expSuperCount.setScale(2, RoundingMode.HALF_UP), postDef);
     }
 
@@ -386,6 +434,8 @@ public final class TurnMultiActionCalculator {
                                                       BigDecimal primaryStackPenalty,
                                                       BigDecimal followStackPenalty,
                                                       List<FollowUpSlot> slots,
+                                                      int normalCounterCount,
+                                                      CounterTierEnum counterTier,
                                                       boolean hasPotentialAa,
                                                       BigDecimal expectedFactor,
                                                       BigDecimal activeExpectedFactor,
@@ -453,13 +503,137 @@ public final class TurnMultiActionCalculator {
                     HUNDRED, aaRes, expectedFactor, ONE,
                     buildCarryNote(priorTemp, priorStack, followUpKi, true)));
             superCount++;
+            priorTemp = priorTemp.add(followTempPct);
+            priorStack = priorStack.add(followStackPerTurn);
         }
 
+        // 4. 普攻反击（按用户指定次数计入反击等效伤害面板 = 显示 ATK × 反击倍率）
+        if (normalCounterCount > 0) {
+            appendNormalCounters(actions, order, normalCounterCount, counterTier,
+                    priorTemp, priorStack, true, expectedFactor, null, evaluator);
+        }
+
+        String maxBaseDesc = includeActiveInMax
+                ? "攻击型主动技 + 首动 + 全部被动追击必杀 + 潜力追击必杀"
+                : "首动 + 全部被动追击必杀 + 潜力追击必杀（未开启主动技）";
         return summarize("极限一回合（峰值上限）",
-                includeActiveInMax
-                        ? "攻击型主动技 + 首动 + 全部被动追击必杀 + 潜力追击必杀"
-                        : "首动 + 全部被动追击必杀 + 潜力追击必杀（未开启主动技）",
+                normalCounterCount > 0
+                        ? String.format("%s + %d 次普攻反击（%s %sx）",
+                        maxBaseDesc, normalCounterCount, counterTier.getDescription(), counterTier.getMultiplier())
+                        : maxBaseDesc,
                 actions, BigDecimal.valueOf(superCount), postMaxDef);
+    }
+
+    /**
+     * 按指定次数追加普攻反击动作：单次反击按「触发时普攻显示 ATK × 反击倍率」计入回合总面板。
+     **/
+    private static void appendNormalCounters(List<TurnActionItemVO> actions,
+                                             int startOrder,
+                                             int counterCount,
+                                             CounterTierEnum counterTier,
+                                             BigDecimal priorTemp,
+                                             BigDecimal priorStack,
+                                             boolean includeActiveBuff,
+                                             BigDecimal expectedFactor,
+                                             CounterCapture capture,
+                                             SingleActionEvaluator evaluator) {
+        ActionEvalResult displayRes = evaluator.evaluate(CalcAttackModeEnum.NORMAL, null, null,
+                ZERO, priorTemp, priorStack, ZERO, ZERO, includeActiveBuff);
+        BigDecimal counterMult = counterTier.getMultiplier();
+        BigDecimal singleCounterExact = displayRes.exactAtk().multiply(counterMult);
+        ActionEvalResult counterEval = new ActionEvalResult(
+                singleCounterExact,
+                displayRes.kiMultiplier(),
+                displayRes.saOrActiveMultiplier().multiply(counterMult));
+        if (capture != null) {
+            capture.displayAtk = floorLong(displayRes.exactAtk());
+            capture.effectiveAtk = floorLong(singleCounterExact);
+        }
+        String note = String.format("单次显示 ATK %,d × %s反击 %sx（共 %d 次）",
+                floorLong(displayRes.exactAtk()), counterTier.getDescription(), counterMult.stripTrailingZeros().toPlainString(), counterCount);
+        for (int i = 1; i <= counterCount; i++) {
+            actions.add(toActionItem(startOrder + i - 1, "NORMAL_COUNTER",
+                    String.format("普攻反击 #%d（%s %sx）", i, counterTier.getDescription(), counterMult.stripTrailingZeros().toPlainString()),
+                    HUNDRED, counterEval, expectedFactor, ONE, note));
+        }
+    }
+
+    private static CounterTierEnum resolveCounterTier(TurnMultiActionConfig cfg, PanelCalcRequest req) {
+        CounterTierEnum parsed = CounterTierEnum.parse(cfg == null ? null : cfg.getNormalCounterTier());
+        if (parsed != null) {
+            return parsed;
+        }
+        parsed = CounterTierEnum.parse(req == null ? null : req.getCounterTier());
+        return parsed != null ? parsed : CounterTierEnum.TREMENDOUS;
+    }
+
+    /**
+     * 纯反击模式（attackMode = COUNTER）回合汇总：按「实际反击面板（显示 ATK × 反击倍率）× 次数」结算。
+     **/
+    private static TurnSummaryVO buildCounterOnlyTurnSummary(PanelCalcRequest req,
+                                                             TurnMultiActionConfig cfg,
+                                                             int counterCount,
+                                                             CounterTierEnum counterTier,
+                                                             boolean includeActiveInMax,
+                                                             BigDecimal totalCritRate,
+                                                             BigDecimal expectedFactor,
+                                                             BigDecimal activeExpectedFactor,
+                                                             BigDecimal aaProbNormal,
+                                                             BigDecimal aaProbWithActive,
+                                                             Long postGuaranteedDef,
+                                                             Long postMaxDef,
+                                                             SingleActionEvaluator evaluator) {
+        BigDecimal priorTemp = nz(req.getSaTempAtkPct());
+        int stackCount = req.getSaStackCount() == null ? 0 : Math.max(0, req.getSaStackCount());
+        BigDecimal priorStack = nz(req.getSaStackAtkPerTurnPct()).multiply(BigDecimal.valueOf(stackCount));
+        boolean regularIncludesActiveBuff = !includeActiveInMax;
+
+        CounterCapture regularCapture = new CounterCapture();
+        List<TurnActionItemVO> regularActions = new ArrayList<>();
+        appendNormalCounters(regularActions, 1, counterCount, counterTier,
+                priorTemp, priorStack, regularIncludesActiveBuff, expectedFactor, regularCapture, evaluator);
+        String regularDesc = String.format("反击实际面板（显示 ATK × %sx）× %d 次",
+                counterTier.getMultiplier().stripTrailingZeros().toPlainString(), counterCount);
+        TurnScenarioSummaryVO guaranteedTurn = summarize("保底一回合（反击汇总）", regularDesc,
+                regularActions, ZERO, postGuaranteedDef);
+        TurnScenarioSummaryVO expectedTurn = summarize("通常期望一回合（反击汇总）", regularDesc,
+                new ArrayList<>(regularActions), ZERO, postGuaranteedDef);
+
+        List<TurnActionItemVO> maxActions = new ArrayList<>();
+        if (includeActiveInMax) {
+            ActionEvalResult activeRes = evaluator.evaluate(CalcAttackModeEnum.ACTIVE, null, null,
+                    ZERO, ZERO, priorStack, ZERO, ZERO, true);
+            maxActions.add(toActionItem(0, "ACTIVE", "行动前 · 攻击型主动技",
+                    HUNDRED, activeRes, activeExpectedFactor, ONE,
+                    "最高气力系数；释放后主动Buff作用于本回合反击"));
+        }
+        appendNormalCounters(maxActions, 1, counterCount, counterTier,
+                priorTemp, priorStack, true, expectedFactor, null, evaluator);
+        String maxDesc = includeActiveInMax
+                ? String.format("攻击型主动技 + 反击实际面板（显示 ATK × %sx）× %d 次",
+                counterTier.getMultiplier().stripTrailingZeros().toPlainString(), counterCount)
+                : regularDesc;
+        TurnScenarioSummaryVO maxTurn = summarize("极限一回合（峰值上限）", maxDesc,
+                maxActions, ZERO, postMaxDef);
+
+        return TurnSummaryVO.builder()
+                .totalCritRatePct(totalCritRate.multiply(HUNDRED).setScale(2, RoundingMode.HALF_UP))
+                .expectedEffectiveMultiplier(expectedFactor.setScale(4, RoundingMode.HALF_UP).stripTrailingZeros())
+                .aaTriggerChanceNormalPct(aaProbNormal.multiply(HUNDRED).setScale(2, RoundingMode.HALF_UP))
+                .aaTriggerChanceWithActivePct(aaProbWithActive.multiply(HUNDRED).setScale(2, RoundingMode.HALF_UP))
+                .guaranteedTurn(guaranteedTurn)
+                .expectedTurn(expectedTurn)
+                .maxTurn(maxTurn)
+                .normalCounterCount(counterCount)
+                .singleCounterDisplayAtk(regularCapture.displayAtk)
+                .singleCounterMultiplier(counterTier.getMultiplier())
+                .singleCounterEffectiveAtk(regularCapture.effectiveAtk)
+                .build();
+    }
+
+    private static final class CounterCapture {
+        Long displayAtk;
+        Long effectiveAtk;
     }
 
     private static ActionEvalResult evaluatePrimary(boolean primaryIsSuper,

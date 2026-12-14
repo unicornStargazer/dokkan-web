@@ -25,6 +25,10 @@ public class CardPO extends BasePO {
      **/
     private String cardName;
     /**
+     * 卡片社区外号/别名（逗号分隔，人工维护，同步时保留）。
+     **/
+    private String aliases;
+    /**
      * 形态全名。
      **/
     private String unitName;

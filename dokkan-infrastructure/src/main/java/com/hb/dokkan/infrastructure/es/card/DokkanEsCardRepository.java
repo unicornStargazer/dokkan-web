@@ -225,7 +225,7 @@ public class DokkanEsCardRepository {
      **/
     public Optional<EsPageInfo<CardEsPO>> queryCardList(CardQueryConditionDTO queryOption) {
         LambdaEsQueryWrapper<CardEsPO> wrapper = EsWrappers.lambdaQuery(CardEsPO.class);
-        wrapper.select("cardId", "cardIcon", "cardName", "title", "type", "propType", "cost", "rarity",
+        wrapper.select("cardId", "cardIcon", "cardName", "aliases", "title", "type", "propType", "cost", "rarity",
                 "publishTime", "orderByTime", "freeCardFlag", "dokkanFesFlag", "carnivalFlag", "ezaFlag",
                 "superEzaFlag", "categories", "links");
         wrapper
@@ -236,8 +236,11 @@ public class DokkanEsCardRepository {
                 .eq(Objects.nonNull(queryOption.getCost()), CardEsPO::getCost, queryOption.getCost())
                 .eq(Objects.nonNull(queryOption.getDokkanFesFlag()), CardEsPO::getDokkanFesFlag, queryOption.getDokkanFesFlag())
                 .eq(Objects.nonNull(queryOption.getCarnivalFlag()), CardEsPO::getCarnivalFlag, queryOption.getCarnivalFlag())
-                .eq(Objects.nonNull(queryOption.getFreeCardFlag()), CardEsPO::getFreeCardFlag, queryOption.getFreeCardFlag())
-                .like(StringUtils.isNotBlank(queryOption.getCardName()), CardEsPO::getCardName, queryOption.getCardName());
+                .eq(Objects.nonNull(queryOption.getFreeCardFlag()), CardEsPO::getFreeCardFlag, queryOption.getFreeCardFlag());
+        String rawCardName = queryOption.getCardName();
+        if (StringUtils.isNotBlank(rawCardName)) {
+            applyCardNameFilter(wrapper, rawCardName);
+        }
         if (Boolean.TRUE.equals(queryOption.getOnlyBaseForm())) {
             wrapper.not(w -> w.exists(CardEsPO::getBaseCardId));
         }
@@ -269,6 +272,43 @@ public class DokkanEsCardRepository {
         }
         EsPageInfo<CardEsPO> esPage = dokkanEsCardMapper.pageQuery(wrapper, queryOption.getPageNum(), queryOption.getPageSize());
         return Optional.ofNullable(esPage);
+    }
+
+    /**
+     * 按同义词及「属性前缀+角色简写」规则组装 cardName / aliases 联合查询条件。
+     **/
+    private void applyCardNameFilter(LambdaEsQueryWrapper<CardEsPO> wrapper, String rawCardName) {
+        CardNameSynonymHelper.ParsedCardQuery parsed = CardNameSynonymHelper.parseQuery(rawCardName);
+        List<String> directKeywords = parsed.getDirectKeywords();
+        if (directKeywords.isEmpty()) {
+            return;
+        }
+        wrapper.and(group -> {
+            appendNameOrAliasMatches(group, directKeywords);
+            if (parsed.hasShorthand()) {
+                List<String> shorthandProps = parsed.getShorthandPropTypes();
+                List<String> shorthandKeywords = parsed.getShorthandKeywords();
+                group.or(shorthand -> {
+                    shorthand.in(CardEsPO::getPropType, shorthandProps);
+                    shorthand.and(nameGroup -> appendNameOrAliasMatches(nameGroup, shorthandKeywords));
+                });
+            }
+        });
+    }
+
+    /**
+     * 在给定分组内追加多个关键词对 cardName 与 aliases 的模糊 OR 匹配。
+     **/
+    private void appendNameOrAliasMatches(LambdaEsQueryWrapper<CardEsPO> group, List<String> keywords) {
+        for (int i = 0; i < keywords.size(); i++) {
+            String candidate = keywords.get(i);
+            if (i > 0) {
+                group.or();
+            }
+            group.like(CardEsPO::getCardName, candidate);
+            group.or();
+            group.like(CardEsPO::getAliases, candidate);
+        }
     }
 
 

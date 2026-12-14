@@ -202,6 +202,24 @@ public class CardStatCalcService {
                 true, steps);
 
         BigDecimal current = eval.exactAtk();
+        Long counterDisplayAtk = null;
+        BigDecimal counterMult = null;
+        Long counterActualRef = null;
+        if (mode == CalcAttackModeEnum.COUNTER) {
+            CounterTierEnum tier = CounterTierEnum.parse(req.getCounterTier());
+            if (tier == null) {
+                tier = CounterTierEnum.TREMENDOUS;
+            }
+            counterDisplayAtk = floorLong(current);
+            counterMult = tier.getMultiplier();
+            current = current.multiply(counterMult);
+            counterActualRef = floorLong(current);
+            recordStep(steps, "COUNTER_MULT", "反击倍率乘区", counterMult, null,
+                    String.format("显示 ATK %d × %s反击 %sx = %s",
+                            counterDisplayAtk, tier.getDescription(), fmt(counterMult), fmt(current)),
+                    current);
+        }
+
         BigDecimal exact = current.setScale(DokkanCalcConstants.DISPLAY_SCALE, RoundingMode.HALF_UP);
         long finalVal = floorLong(current);
         long effectiveAllTypesVal = floorLong(current.multiply(DokkanCalcConstants.ALL_TYPES_FACTOR));
@@ -215,22 +233,13 @@ public class CardStatCalcService {
                 : TurnMultiActionCalculator.resolveExpectedEffectiveFactor(req.getTurnConfig(), critRate);
         long expectedEffectiveVal = floorLong(current.multiply(expectedFactor));
 
-        BigDecimal counterMult = null;
-        Long counterCritRef = null;
-        if (mode == CalcAttackModeEnum.COUNTER) {
-            CounterTierEnum tier = CounterTierEnum.parse(req.getCounterTier());
-            if (tier != null) {
-                counterMult = tier.getMultiplier();
-                counterCritRef = floorLong(current.multiply(counterMult));
-            }
-        }
-
         return PanelSideResultVO.builder()
                 .finalValue(finalVal)
                 .exactValue(exact)
                 .usedStepOrder(hasFlatBonus)
+                .counterDisplayAtk(counterDisplayAtk)
                 .counterMultiplier(counterMult)
-                .counterCritReferenceValue(counterCritRef)
+                .counterCritReferenceValue(counterActualRef)
                 .effectiveAllTypesValue(effectiveAllTypesVal)
                 .criticalValue(criticalVal)
                 .expectedEffectiveValue(expectedEffectiveVal)

@@ -52,4 +52,24 @@ public class TurnSummaryVO implements Serializable {
      * 极限一回合（攻击型主动技 + 首动 + 全部被动追击必杀 + 潜力追击必杀）。
      **/
     private TurnScenarioSummaryVO maxTurn;
+
+    /**
+     * 本回合普攻反击次数（用户指定 > 0 时返回）。
+     **/
+    private Integer normalCounterCount;
+
+    /**
+     * 单次普攻反击的显示 ATK（未乘反击倍率，用于带入伤害结算公式）。
+     **/
+    private Long singleCounterDisplayAtk;
+
+    /**
+     * 普攻反击倍率（2.0 / 3.0 / 4.0 / 5.0）。
+     **/
+    private BigDecimal singleCounterMultiplier;
+
+    /**
+     * 单次普攻反击的等效伤害面板（显示 ATK × 反击倍率）。
+     **/
+    private Long singleCounterEffectiveAtk;
 }

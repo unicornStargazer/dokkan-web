@@ -92,8 +92,26 @@ public final class DamageSettlementCalculator {
                 rawMin));
 
         int attackerKi = input.getAttackerKi() == null ? DokkanCalcConstants.UR_MAX_KI : input.getAttackerKi();
-        return finalizeDamageOutcome(rawMin, rawAvg, rawMax, enemyDrPct, effectiveDef, null,
+        DamageOutcomeVO outcome = finalizeDamageOutcome(rawMin, rawAvg, rawMax, enemyDrPct, effectiveDef, null,
                 dokkanMult, mod, attackerKi, steps);
+
+        int counterCount = input.getCounterCount() == null ? 1 : input.getCounterCount();
+        if (counterCount < 1) {
+            throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR, "反击次数(counterCount)必须大于等于 1");
+        }
+        if (counterMult != null && counterCount > 1) {
+            long totalMin = outcome.getMinDamage() * counterCount;
+            long totalAvg = outcome.getAvgDamage() * counterCount;
+            long totalMax = outcome.getMaxDamage() * counterCount;
+            steps.add(buildStep("COUNTER_TOTAL", "累计反击总伤害", BigDecimal.valueOf(counterCount), null,
+                    String.format("单次反击伤害 [%d ~ %d] × %d 次 = [%d ~ %d]",
+                            outcome.getMinDamage(), outcome.getMaxDamage(), counterCount, totalMin, totalMax),
+                    BigDecimal.valueOf(totalAvg)));
+            outcome.setMinDamage(totalMin);
+            outcome.setAvgDamage(totalAvg);
+            outcome.setMaxDamage(totalMax);
+        }
+        return outcome;
     }
 
     /**

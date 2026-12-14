@@ -9,6 +9,7 @@ import com.hb.dokkan.common.domain.po.es.cards.CardEsPO;
 import com.hb.dokkan.common.domain.po.mysql.cards.*;
 import com.hb.dokkan.common.domain.po.mysql.category.DokkanCategoryPO;
 import com.hb.dokkan.common.domain.po.mysql.link.DokkanLinkPO;
+import com.hb.dokkan.common.domain.request.cards.CardAliasUpdateRequest;
 import com.hb.dokkan.common.domain.request.cards.CardTagBatchRequest;
 import com.hb.dokkan.common.exception.domain.DokkanBizException;
 import com.hb.dokkan.infrastructure.es.card.mapper.DokkanEsCardMapper;
@@ -337,6 +338,54 @@ public class SyncDataService {
         Integer updated = transactionTemplate.execute(status -> cardRepository.updateTags(ids, request));
         syncEsCardsByCardIds(ids);
         return Objects.requireNonNull(updated);
+    }
+
+    /**
+     * 卡片外号/别名字段最大字符长度，与 card.aliases 列定义保持一致。
+     **/
+    private static final int CARD_ALIAS_MAX_LENGTH = 512;
+
+    /**
+     * 更新单张卡片社区外号/别名，事务提交 MySQL 后同步刷新对应 ES 文档。
+     **/
+    public String updateAliases(CardAliasUpdateRequest request) {
+        List<Long> requestedIds = List.of(request.getCardId());
+        List<Long> ids = validateCardIds(requestedIds, 1);
+        Long cardId = ids.get(0);
+        String normalized = normalizeAliases(request.getAliases());
+        Integer updated = transactionTemplate.execute(status -> cardRepository.updateAliases(cardId, normalized));
+        if (updated == null || updated == 0) {
+            throw new DokkanBizException(ExceptionErrorCode.QUERY_PARAM_ERROR);
+        }
+        syncEsCardsByCardIds(ids);
+        return normalized;
+    }
+
+    private String normalizeAliases(List<String> rawAliases) {
+        if (rawAliases == null || rawAliases.isEmpty()) {
+            return null;
+        }
+        Set<String> deduped = new LinkedHashSet<>();
+        for (String item : rawAliases) {
+            if (StringUtils.isBlank(item)) {
+                continue;
+            }
+            String[] pieces = item.split("[,，、;；]+");
+            for (String piece : pieces) {
+                String cleaned = piece.trim();
+                if (StringUtils.isNotBlank(cleaned)) {
+                    deduped.add(cleaned);
+                }
+            }
+        }
+        if (deduped.isEmpty()) {
+            return null;
+        }
+        String joined = String.join(",", deduped);
+        if (joined.length() > CARD_ALIAS_MAX_LENGTH) {
+            throw new DokkanBizException(ExceptionErrorCode.QUERY_PARAM_ERROR);
+        }
+        return joined;
     }
 
     /**

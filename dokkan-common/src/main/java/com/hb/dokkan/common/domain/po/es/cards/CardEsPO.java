@@ -56,6 +56,10 @@ public class CardEsPO implements Serializable {
      **/
     private String cardName;
     /**
+     * 卡片社区外号/别名（逗号分隔，支持 ES 模糊检索）。
+     **/
+    private String aliases;
+    /**
      * 卡片描述
      **/
     private String title;

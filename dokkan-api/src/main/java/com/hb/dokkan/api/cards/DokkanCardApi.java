@@ -1,5 +1,6 @@
 package com.hb.dokkan.api.cards;
 
+import com.hb.dokkan.common.domain.request.cards.CardAliasUpdateRequest;
 import com.hb.dokkan.common.domain.request.cards.CardQueryRequest;
 import com.hb.dokkan.common.domain.request.cards.CardTagBatchRequest;
 import com.hb.dokkan.common.domain.response.base.DokkanResponse;
@@ -64,5 +65,13 @@ public class DokkanCardApi {
     @PostMapping("/tags/batch")
     public DokkanResponse<Integer> batchUpdateTags(@RequestBody CardTagBatchRequest request) {
         return cardDelegate.batchUpdateTags(request);
+    }
+
+    /**
+     * 更新单张卡片的社区外号/别名（自动同步到 ES）。
+     **/
+    @PostMapping("/aliases/update")
+    public DokkanResponse<String> updateAliases(@RequestBody CardAliasUpdateRequest request) {
+        return cardDelegate.updateAliases(request);
     }
 }

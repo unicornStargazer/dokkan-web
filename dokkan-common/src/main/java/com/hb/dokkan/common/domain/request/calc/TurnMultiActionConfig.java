@@ -101,4 +101,16 @@ public class TurnMultiActionConfig implements Serializable {
      * 主动技是否必定暴击（默认 false；true 时主动技期望有效面板直接按 ×1.875）。
      **/
     private Boolean activeSkillGuaranteedCrit = false;
+
+    /* ==================== 普攻反击配置 ==================== */
+
+    /**
+     * 本回合普攻反击次数（0 表示不计反击；支持用户按实战Boss普攻段数指定，例如 1~20 次）。
+     **/
+    private Integer normalCounterCount = 0;
+
+    /**
+     * 普攻反击威力档位（ENORMOUS=2.0x / TREMENDOUS=3.0x / FEROCIOUS=4.0x / SUPER_FEROCIOUS=5.0x；留空沿用主请求 counterTier 或默认 TREMENDOUS）。
+     **/
+    private String normalCounterTier;
 }
