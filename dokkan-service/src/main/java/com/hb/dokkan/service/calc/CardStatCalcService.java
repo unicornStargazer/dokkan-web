@@ -4,8 +4,11 @@ import com.hb.dokkan.common.constants.CardSyncConstants;
 import com.hb.dokkan.common.constants.DokkanCalcConstants;
 import com.hb.dokkan.common.constants.ExceptionErrorCode;
 import com.hb.dokkan.common.domain.po.mysql.cards.CardPO;
+import com.hb.dokkan.common.domain.po.mysql.cards.CardSkillPO;
 import com.hb.dokkan.common.domain.po.mysql.cards.CardStatePO;
 import com.hb.dokkan.common.domain.request.calc.DamageCalcRequest;
+import com.hb.dokkan.common.domain.request.calc.DamageDealtInput;
+import com.hb.dokkan.common.domain.request.calc.DamageTakenInput;
 import com.hb.dokkan.common.domain.request.calc.HpScalingParam;
 import com.hb.dokkan.common.domain.request.calc.PanelCalcRequest;
 import com.hb.dokkan.common.domain.request.calc.TurnMultiActionConfig;
@@ -27,6 +30,7 @@ import com.hb.dokkan.common.enums.calc.SuperAttackTierEnum;
 import com.hb.dokkan.common.exception.domain.DokkanBizException;
 import com.hb.dokkan.common.utils.JsonUtils;
 import com.hb.dokkan.common.utils.StringUtils;
+import com.hb.dokkan.infrastructure.mysql.cards.CardSkillRepository;
 import com.hb.dokkan.infrastructure.mysql.cards.CardStateRepository;
 import com.hb.dokkan.infrastructure.mysql.cards.DokkanCardRepository;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -74,12 +78,20 @@ public class CardStatCalcService {
 
     private final DokkanCardRepository dokkanCardRepository;
     private final CardStateRepository cardStateRepository;
+    private final CardSkillRepository cardSkillRepository;
+
+    public CardStatCalcService(DokkanCardRepository dokkanCardRepository,
+                               CardStateRepository cardStateRepository) {
+        this(dokkanCardRepository, cardStateRepository, null);
+    }
 
     @Autowired
     public CardStatCalcService(@Autowired(required = false) DokkanCardRepository dokkanCardRepository,
-                               @Autowired(required = false) CardStateRepository cardStateRepository) {
+                               @Autowired(required = false) CardStateRepository cardStateRepository,
+                               @Autowired(required = false) CardSkillRepository cardSkillRepository) {
         this.dokkanCardRepository = dokkanCardRepository;
         this.cardStateRepository = cardStateRepository;
+        this.cardSkillRepository = cardSkillRepository;
     }
 
     /**
@@ -115,10 +127,10 @@ public class CardStatCalcService {
                     ? null : defenseBreakdown.getPostActionMax().getFinalValue();
             turnSummary = TurnMultiActionCalculator.calculateTurnSummary(
                     request, attackMode, resolvedCard, postGuaranteedDef, postMaxDef,
-                    (mode, kiOverride, saBaseOverride, curTempPct, priorTempPct, priorStackPct, curStackGainPct, stackPenaltyPct, includeActiveBuff) ->
+                    (mode, kiOverride, saBaseOverride, curTempPct, priorTempPct, priorStackPct, curStackGainPct, stackPenaltyPct, includeActiveBuff, includeSingleAttackOnly) ->
                             executeAttackPipeline(request, resolvedCard, mode, kiOverride, saBaseOverride,
                                     curTempPct, priorTempPct, priorStackPct, curStackGainPct, stackPenaltyPct,
-                                    includeActiveBuff, null));
+                                    includeActiveBuff, includeSingleAttackOnly, null));
         }
 
         return PanelCalcResponse.builder()
@@ -146,27 +158,37 @@ public class CardStatCalcService {
                 TypeEffectivenessCalculator.parsePropType(request.getEnemyPropType(), "敌方属性(enemyPropType)");
 
         DamageOutcomeVO dealtOutcome = null;
+        DamageOutcomeVO preActionTakenOutcome = null;
         DamageOutcomeVO takenOutcome = null;
         if (mode == DamageCalcModeEnum.DEALT || mode == DamageCalcModeEnum.BOTH) {
-            if (request.getDealt() == null) {
+            DamageDealtInput dealtInput = request.getDealt();
+            if (dealtInput == null) {
                 throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR, "计算造成伤害时 dealt 参数不能为空");
             }
-            dealtOutcome = DamageSettlementCalculator.calculateDamageDealt(request.getDealt(), playerProp, enemyProp);
+            dealtOutcome = DamageSettlementCalculator.calculateDamageDealt(dealtInput, playerProp, enemyProp);
         }
         if (mode == DamageCalcModeEnum.TAKEN || mode == DamageCalcModeEnum.BOTH) {
-            if (request.getTaken() == null) {
-                throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR, "计算承受伤害时 taken 参数不能为空");
+            DamageTakenInput preActionInput = request.getPreActionTaken();
+            DamageTakenInput postActionInput = request.getTaken();
+            if (preActionInput == null && postActionInput == null) {
+                throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR, "计算承受伤害时 preActionTaken 或 taken 至少填一项");
             }
-            takenOutcome = DamageSettlementCalculator.calculateDamageTaken(request.getTaken(), playerProp, enemyProp);
+            if (preActionInput != null) {
+                preActionTakenOutcome = DamageSettlementCalculator.calculateDamageTaken(preActionInput, playerProp, enemyProp);
+            }
+            if (postActionInput != null) {
+                takenOutcome = DamageSettlementCalculator.calculateDamageTaken(postActionInput, playerProp, enemyProp);
+            }
         }
 
-        return DamageCalcResponse.builder()
-                .mode(mode.name())
-                .playerPropType(playerProp.getDisplayName())
-                .enemyPropType(enemyProp.getDisplayName())
-                .dealtResult(dealtOutcome)
-                .takenResult(takenOutcome)
-                .build();
+        var responseBuilder = DamageCalcResponse.builder();
+        responseBuilder.mode(mode.name());
+        responseBuilder.playerPropType(playerProp.getDisplayName());
+        responseBuilder.enemyPropType(enemyProp.getDisplayName());
+        responseBuilder.dealtResult(dealtOutcome);
+        responseBuilder.preActionTakenResult(preActionTakenOutcome);
+        responseBuilder.takenResult(takenOutcome);
+        return responseBuilder.build();
     }
 
     /* ==================== 1. 统一攻击面板计算流水线 ==================== */
@@ -196,10 +218,11 @@ public class CardStatCalcService {
                 || isNonZero(req.getWhenAttackingAtkFlat());
 
         List<CalcStepVO> steps = new ArrayList<>();
+        boolean includeSingleAttackOnly = mode != CalcAttackModeEnum.COUNTER && mode != CalcAttackModeEnum.ACTIVE;
         TurnMultiActionCalculator.ActionEvalResult eval = executeAttackPipeline(
                 req, resolvedCard, mode, null, null,
                 nz(req.getSaTempAtkPct()), BigDecimal.ZERO, stackTotalPct, BigDecimal.ZERO, stackPenaltyPct,
-                true, steps);
+                true, includeSingleAttackOnly, steps);
 
         BigDecimal current = eval.exactAtk();
         Long counterDisplayAtk = null;
@@ -263,6 +286,7 @@ public class CardStatCalcService {
                                                                              BigDecimal curStackGainPct,
                                                                              BigDecimal stackPenaltyPct,
                                                                              boolean includeActiveBuff,
+                                                                             boolean includeSingleAttackOnly,
                                                                              List<CalcStepVO> steps) {
         Long baseAtk = resolvedCard.getBaseAtk();
         if (baseAtk == null || baseAtk <= 0) {
@@ -365,14 +389,19 @@ public class CardStatCalcService {
                     String.format("1 + %s%% = %s", fmt(req.getDomainAtkPct()), fmt(domainMult)), current);
         }
 
-        // 9. 后置被动乘区（百分比 -> 固定数值）
-        BigDecimal whenAtkPct = sumPcts(req.getWhenAttackingAtkPcts());
+        // 9. 后置被动乘区（百分比 -> 固定数值；单次暂时加攻仅首动生效，追击/反击自动剔除）
+        BigDecimal baseWhenAtkPct = sumPcts(req.getWhenAttackingAtkPcts());
+        BigDecimal singleOnlyAtkPct = includeSingleAttackOnly ? sumPcts(req.getSingleAttackOnlyAtkPcts()) : BigDecimal.ZERO;
+        BigDecimal whenAtkPct = baseWhenAtkPct.add(singleOnlyAtkPct);
         BigDecimal whenAtkFlat = nz(req.getWhenAttackingAtkFlat());
         if (isNonZero(whenAtkPct) || isNonZero(whenAtkFlat)) {
             BigDecimal whenAtkMult = pctToMultiplier(whenAtkPct);
             current = applyMultiplierAndFlat(current, whenAtkMult, whenAtkFlat);
+            String whenFormula = isNonZero(singleOnlyAtkPct)
+                    ? String.format("1 + (常规 %s%% + 单次暂时 %s%%) = %s", fmt(baseWhenAtkPct), fmt(singleOnlyAtkPct), fmt(whenAtkMult))
+                    : String.format("1 + %s%% = %s", fmt(whenAtkPct), fmt(whenAtkMult));
             recordStep(steps, "WHEN_ATTACKING", "后置被动乘区", whenAtkMult, whenAtkFlat,
-                    appendFlatDetail(String.format("1 + %s%% = %s", fmt(whenAtkPct), fmt(whenAtkMult)), whenAtkFlat), current);
+                    appendFlatDetail(whenFormula, whenAtkFlat), current);
         }
 
         // 10. 必杀 / 主动技乘区
@@ -582,16 +611,15 @@ public class CardStatCalcService {
                         fmt(nz(req.getLeaderDefPct())), fmt(nz(req.getFriendLeaderDefPct())), fmt(leaderMult)), leaderFlat),
                 current);
 
-        // 3. 前置被动
+        // 3. 前置被动（含仅行动前生效的 DEF 加成；行动后自动剔除）
         BigDecimal sotListPct = sumPcts(req.getStartOfTurnDefPcts());
+        BigDecimal preOnlyPct = includeWhenAttacking ? BigDecimal.ZERO : sumPcts(req.getPreActionOnlyDefPcts());
         BigDecimal hpPct = computeHpScalingPct(req.getHpScalingDef(), "前置防御 HP 浮动被动");
-        BigDecimal sotTotalPct = sotListPct.add(hpPct);
+        BigDecimal sotTotalPct = sotListPct.add(preOnlyPct).add(hpPct);
         BigDecimal sotMult = pctToMultiplier(sotTotalPct);
         BigDecimal sotFlat = nz(req.getStartOfTurnDefFlat());
         current = applyMultiplierAndFlat(current, sotMult, sotFlat);
-        String sotDetail = isNonZero(hpPct)
-                ? String.format("1 + (%s%% + HP浮动 %s%%) = %s", fmt(sotListPct), fmt(hpPct), fmt(sotMult))
-                : String.format("1 + %s%% = %s", fmt(sotTotalPct), fmt(sotMult));
+        String sotDetail = buildDefenseSotDetail(sotListPct, preOnlyPct, hpPct, sotMult);
         recordStep(steps, "START_OF_TURN", "前置被动乘区", sotMult, sotFlat, appendFlatDetail(sotDetail, sotFlat), current);
 
         // 4. 道具乘区
@@ -718,6 +746,9 @@ public class CardStatCalcService {
                 : (card != null && Objects.equals(card.getRarity(), CardRarityEnum.LR.getRarity()));
 
         boolean cannotAttack = isPassiveCannotAttack(chosenState == null ? null : chosenState.getPassiveSkillDesc());
+        if (req.getCardId() != null) {
+            applyResolvedSuperDefaults(req, chosenState, Boolean.TRUE.equals(resolvedIsLr));
+        }
 
         return ResolvedCardStatsVO.builder()
                 .cardId(card == null ? req.getCardId() : card.getCardId())
@@ -731,6 +762,86 @@ public class CardStatCalcService {
                 .baseDef(finalBaseDef)
                 .cannotAttack(cannotAttack)
                 .build();
+    }
+
+    /**
+     * 按 cardId 自动解析当前觉醒状态的 18 气/12 气必杀倍率、1~2 回合临时加攻防与永久/多回合叠攻防默认值（不覆盖调用方显式传参）。
+     **/
+    private void applyResolvedSuperDefaults(PanelCalcRequest req, CardStatePO chosenState, boolean isLr) {
+        if (cardSkillRepository == null || req.getCardId() == null) {
+            return;
+        }
+        List<CardSkillPO> allSkills = cardSkillRepository.queryByCardIds(List.of(req.getCardId()));
+        if (allSkills == null || allSkills.isEmpty()) {
+            return;
+        }
+        String targetState = chosenState != null && StringUtils.isNotBlank(chosenState.getStateKey())
+                ? chosenState.getStateKey() : CardStateEnum.BASE.getKey();
+        List<CardSkillPO> superSkills = allSkills.stream()
+                .filter(s -> "super".equalsIgnoreCase(s.getSkillType()))
+                .filter(s -> targetState.equalsIgnoreCase(s.getStateKey()))
+                .toList();
+        if (superSkills.isEmpty()) {
+            superSkills = allSkills.stream()
+                    .filter(s -> "super".equalsIgnoreCase(s.getSkillType()))
+                    .filter(s -> CardStateEnum.BASE.getKey().equalsIgnoreCase(s.getStateKey()))
+                    .toList();
+        }
+        if (superSkills.isEmpty()) {
+            return;
+        }
+        int defaultSaMax = isLr
+                ? (CardStateEnum.BASE.getKey().equalsIgnoreCase(targetState) ? 20 : 25)
+                : (CardStateEnum.BASE.getKey().equalsIgnoreCase(targetState) ? 10 : 15);
+        int saLvMax = chosenState != null && chosenState.getSaLvMax() != null ? chosenState.getSaLvMax() : defaultSaMax;
+        CardSuperAttackParser.CardSuperProfile profile = CardSuperAttackParser.parse(superSkills, isLr, saLvMax);
+        if (profile == null) {
+            return;
+        }
+
+        CardSuperAttackParser.ParsedSuperAttack primary = profile.primarySuper();
+        CardSuperAttackParser.ParsedSuperAttack followUp = profile.followUpSuper();
+        if (req.getSaBaseMultiplierPct() == null && StringUtils.isBlank(req.getSaDamageTier())) {
+            req.setSaBaseMultiplierPct(primary.baseMultiplierPct());
+        }
+        if (req.getSaTempAtkPct() == null) {
+            req.setSaTempAtkPct(primary.tempAtkPct());
+        }
+        if (req.getSaStackAtkPerTurnPct() == null && isNonZero(primary.stackAtkPct())) {
+            req.setSaStackAtkPerTurnPct(primary.stackAtkPct());
+        }
+        BigDecimal primaryDefRaise = primary.defRaisePerSuperPct();
+        if (req.getSaDefBoostPcts() == null && isNonZero(primaryDefRaise)) {
+            req.setSaDefBoostPcts(List.of(primaryDefRaise));
+        }
+        int stackCount = req.getSaStackCount() == null ? 0 : Math.max(0, req.getSaStackCount());
+        if (req.getPreActionSaDefBoostPcts() == null && isNonZero(primary.stackDefPct()) && stackCount > 1) {
+            BigDecimal priorDefStack = primary.stackDefPct().multiply(BigDecimal.valueOf(stackCount - 1L));
+            req.setPreActionSaDefBoostPcts(List.of(priorDefStack));
+        }
+
+        TurnMultiActionConfig cfg = req.getTurnConfig();
+        if (cfg == null) {
+            return;
+        }
+        if (cfg.getPrimarySaDefRaisePct() == null && isNonZero(primaryDefRaise)) {
+            cfg.setPrimarySaDefRaisePct(primaryDefRaise);
+        }
+        if (followUp != null) {
+            if (cfg.getFollowUpSaBaseMultiplierPct() == null && StringUtils.isBlank(cfg.getFollowUpSaDamageTier())) {
+                cfg.setFollowUpSaBaseMultiplierPct(followUp.baseMultiplierPct());
+            }
+            if (cfg.getFollowUpSaTempAtkPct() == null) {
+                cfg.setFollowUpSaTempAtkPct(followUp.tempAtkPct());
+            }
+            if (cfg.getFollowUpSaStackAtkPct() == null && isNonZero(followUp.stackAtkPct())) {
+                cfg.setFollowUpSaStackAtkPct(followUp.stackAtkPct());
+            }
+            BigDecimal followDefRaise = followUp.defRaisePerSuperPct();
+            if (cfg.getFollowUpSaDefRaisePct() == null && isNonZero(followDefRaise)) {
+                cfg.setFollowUpSaDefRaisePct(followDefRaise);
+            }
+        }
     }
 
     /**
@@ -845,6 +956,21 @@ public class CardStatCalcService {
         return new long[]{0L, 0L};
     }
 
+    private String buildDefenseSotDetail(BigDecimal sotListPct, BigDecimal preOnlyPct, BigDecimal hpPct, BigDecimal sotMult) {
+        if (!isNonZero(preOnlyPct) && !isNonZero(hpPct)) {
+            return String.format("1 + %s%% = %s", fmt(sotListPct), fmt(sotMult));
+        }
+        StringBuilder parts = new StringBuilder();
+        parts.append(fmt(sotListPct)).append("%");
+        if (isNonZero(preOnlyPct)) {
+            parts.append(" + 仅动前 ").append(fmt(preOnlyPct)).append("%");
+        }
+        if (isNonZero(hpPct)) {
+            parts.append(" + HP浮动 ").append(fmt(hpPct)).append("%");
+        }
+        return String.format("1 + (%s) = %s", parts, fmt(sotMult));
+    }
+
     private DamageCalcModeEnum resolveDamageMode(DamageCalcRequest request) {
         if (StringUtils.isNotBlank(request.getMode())) {
             DamageCalcModeEnum parsed = DamageCalcModeEnum.parse(request.getMode());
@@ -854,7 +980,7 @@ public class CardStatCalcService {
             return parsed;
         }
         boolean hasDealt = request.getDealt() != null;
-        boolean hasTaken = request.getTaken() != null;
+        boolean hasTaken = request.getTaken() != null || request.getPreActionTaken() != null;
         if (hasDealt && hasTaken) {
             return DamageCalcModeEnum.BOTH;
         }

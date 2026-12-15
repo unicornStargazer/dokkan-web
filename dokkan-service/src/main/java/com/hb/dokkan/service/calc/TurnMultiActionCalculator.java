@@ -49,7 +49,8 @@ public final class TurnMultiActionCalculator {
                                   BigDecimal priorStackTotalPct,
                                   BigDecimal currentActionStackGainPct,
                                   BigDecimal stackPenaltyPct,
-                                  boolean includeActiveBuff);
+                                  boolean includeActiveBuff,
+                                  boolean includeSingleAttackOnly);
     }
 
     /**
@@ -183,9 +184,10 @@ public final class TurnMultiActionCalculator {
 
         // 准备首动与追击必杀基础参数
         boolean primaryIsSuper = primaryMode == CalcAttackModeEnum.SUPER;
+        boolean isLr = Boolean.TRUE.equals(resolvedCard.getIsLr());
         BigDecimal primarySaBasePct = primaryIsSuper ? resolvePrimarySaBasePct(req) : null;
-        BigDecimal followUpSaBasePct = resolveFollowUpSaBasePct(req, cfg, primarySaBasePct);
-        int followUpKi = resolveFollowUpKi(cfg, Boolean.TRUE.equals(resolvedCard.getIsLr()));
+        BigDecimal followUpSaBasePct = resolveFollowUpSaBasePct(req, cfg, primarySaBasePct, isLr);
+        int followUpKi = resolveFollowUpKi(cfg, isLr);
 
         BigDecimal primaryTempPct = nz(req.getSaTempAtkPct());
         BigDecimal followTempPct = cfg.getFollowUpSaTempAtkPct() != null ? cfg.getFollowUpSaTempAtkPct() : primaryTempPct;
@@ -290,7 +292,7 @@ public final class TurnMultiActionCalculator {
             boolean guaranteedSuper = slot.superRate.compareTo(ONE) >= 0;
             if (guaranteedSuper) {
                 ActionEvalResult res = evaluator.evaluate(CalcAttackModeEnum.SUPER, followUpKi, followUpSaBasePct,
-                        followTempPct, priorTemp, priorStack, followStackPerTurn, followStackPenalty, includeActiveBuff);
+                        followTempPct, priorTemp, priorStack, followStackPerTurn, followStackPenalty, includeActiveBuff, false);
                 actions.add(toActionItem(order++, "PASSIVE_SUPER",
                         String.format("第 %d 动 · 必中被动追击必杀(%d气)", order - 1, followUpKi),
                         HUNDRED, res, expectedFactor, ONE,
@@ -300,7 +302,7 @@ public final class TurnMultiActionCalculator {
                 priorStack = priorStack.add(followStackPerTurn);
             } else {
                 ActionEvalResult res = evaluator.evaluate(CalcAttackModeEnum.NORMAL, null, null,
-                        ZERO, priorTemp, priorStack, ZERO, ZERO, includeActiveBuff);
+                        ZERO, priorTemp, priorStack, ZERO, ZERO, includeActiveBuff, false);
                 actions.add(toActionItem(order++, "PASSIVE_NORMAL",
                         String.format("第 %d 动 · 必中被动追击普攻(保底)", order - 1),
                         HUNDRED, res, expectedFactor, ONE,
@@ -368,7 +370,7 @@ public final class TurnMultiActionCalculator {
             BigDecimal pNormal = slot.triggerRate.multiply(ONE.subtract(slot.superRate));
             if (pSuper.compareTo(ZERO) > 0) {
                 ActionEvalResult res = evaluator.evaluate(CalcAttackModeEnum.SUPER, followUpKi, followUpSaBasePct,
-                        followTempPct, expTemp, expStack, followStackPerTurn, followStackPenalty, includeActiveBuff);
+                        followTempPct, expTemp, expStack, followStackPerTurn, followStackPenalty, includeActiveBuff, false);
                 actions.add(toActionItem(order++, "PASSIVE_SUPER",
                         String.format("被动追击#%d · 必杀(%d气)", passiveIdx, followUpKi),
                         pSuper.multiply(HUNDRED), res, expectedFactor, pSuper,
@@ -376,7 +378,7 @@ public final class TurnMultiActionCalculator {
             }
             if (pNormal.compareTo(ZERO) > 0) {
                 ActionEvalResult res = evaluator.evaluate(CalcAttackModeEnum.NORMAL, null, null,
-                        ZERO, expTemp, expStack, ZERO, ZERO, includeActiveBuff);
+                        ZERO, expTemp, expStack, ZERO, ZERO, includeActiveBuff, false);
                 actions.add(toActionItem(order++, "PASSIVE_NORMAL",
                         String.format("被动追击#%d · 普攻", passiveIdx),
                         pNormal.multiply(HUNDRED), res, expectedFactor, pNormal,
@@ -393,14 +395,14 @@ public final class TurnMultiActionCalculator {
             BigDecimal pAaSuper = aaProbNormal.multiply(HALF);
             BigDecimal pAaNormal = aaProbNormal.multiply(HALF);
             ActionEvalResult aaSuper = evaluator.evaluate(CalcAttackModeEnum.SUPER, followUpKi, followUpSaBasePct,
-                    followTempPct, expTemp, expStack, followStackPerTurn, followStackPenalty, includeActiveBuff);
+                    followTempPct, expTemp, expStack, followStackPerTurn, followStackPenalty, includeActiveBuff, false);
             actions.add(toActionItem(order++, "POTENTIAL_SUPER",
                     String.format("潜力追击 · 必杀(%d气)", followUpKi),
                     pAaSuper.multiply(HUNDRED), aaSuper, expectedFactor, pAaSuper,
                     String.format("潜力追击总触发率 %s%% 的 50%%", aaProbNormal.multiply(HUNDRED).setScale(1, RoundingMode.HALF_UP))));
 
             ActionEvalResult aaNormal = evaluator.evaluate(CalcAttackModeEnum.NORMAL, null, null,
-                    ZERO, expTemp, expStack, ZERO, ZERO, includeActiveBuff);
+                    ZERO, expTemp, expStack, ZERO, ZERO, includeActiveBuff, false);
             actions.add(toActionItem(order++, "POTENTIAL_NORMAL",
                     "潜力追击 · 普攻(维持当前气力)",
                     pAaNormal.multiply(HUNDRED), aaNormal, expectedFactor, pAaNormal,
@@ -449,7 +451,7 @@ public final class TurnMultiActionCalculator {
         // 0. 攻击型主动技（行动前释放，吃行动前已有叠攻；若带群体/自身主动 Buff，后续全部多动同步享受）
         if (includeActiveInMax) {
             ActionEvalResult activeRes = evaluator.evaluate(CalcAttackModeEnum.ACTIVE, null, null,
-                    ZERO, ZERO, initialPriorStackPct, ZERO, ZERO, true);
+                    ZERO, ZERO, initialPriorStackPct, ZERO, ZERO, true, false);
             actions.add(toActionItem(0, "ACTIVE", "行动前 · 攻击型主动技",
                     HUNDRED, activeRes, activeExpectedFactor, ONE,
                     "最高气力系数；吃回合前已有叠攻，释放后主动Buff作用于后续多动"));
@@ -476,7 +478,7 @@ public final class TurnMultiActionCalculator {
             }
             if (slot.superRate.compareTo(ZERO) > 0) {
                 ActionEvalResult res = evaluator.evaluate(CalcAttackModeEnum.SUPER, followUpKi, followUpSaBasePct,
-                        followTempPct, priorTemp, priorStack, followStackPerTurn, followStackPenalty, true);
+                        followTempPct, priorTemp, priorStack, followStackPerTurn, followStackPenalty, true, false);
                 actions.add(toActionItem(order++, "PASSIVE_SUPER",
                         String.format("第 %d 动 · 被动追击必杀(%d气)", order - 1, followUpKi),
                         HUNDRED, res, expectedFactor, ONE,
@@ -486,7 +488,7 @@ public final class TurnMultiActionCalculator {
                 priorStack = priorStack.add(followStackPerTurn);
             } else {
                 ActionEvalResult res = evaluator.evaluate(CalcAttackModeEnum.NORMAL, null, null,
-                        ZERO, priorTemp, priorStack, ZERO, ZERO, true);
+                        ZERO, priorTemp, priorStack, ZERO, ZERO, true, false);
                 actions.add(toActionItem(order++, "PASSIVE_NORMAL",
                         String.format("第 %d 动 · 被动追击普攻", order - 1),
                         HUNDRED, res, expectedFactor, ONE,
@@ -497,7 +499,7 @@ public final class TurnMultiActionCalculator {
         // 3. 潜力追击必杀（极限上限）
         if (hasPotentialAa) {
             ActionEvalResult aaRes = evaluator.evaluate(CalcAttackModeEnum.SUPER, followUpKi, followUpSaBasePct,
-                    followTempPct, priorTemp, priorStack, followStackPerTurn, followStackPenalty, true);
+                    followTempPct, priorTemp, priorStack, followStackPerTurn, followStackPenalty, true, false);
             actions.add(toActionItem(order++, "POTENTIAL_SUPER",
                     String.format("第 %d 动 · 潜力追击必杀(%d气)", order - 1, followUpKi),
                     HUNDRED, aaRes, expectedFactor, ONE,
@@ -538,7 +540,7 @@ public final class TurnMultiActionCalculator {
                                              CounterCapture capture,
                                              SingleActionEvaluator evaluator) {
         ActionEvalResult displayRes = evaluator.evaluate(CalcAttackModeEnum.NORMAL, null, null,
-                ZERO, priorTemp, priorStack, ZERO, ZERO, includeActiveBuff);
+                ZERO, priorTemp, priorStack, ZERO, ZERO, includeActiveBuff, false);
         BigDecimal counterMult = counterTier.getMultiplier();
         BigDecimal singleCounterExact = displayRes.exactAtk().multiply(counterMult);
         ActionEvalResult counterEval = new ActionEvalResult(
@@ -602,7 +604,7 @@ public final class TurnMultiActionCalculator {
         List<TurnActionItemVO> maxActions = new ArrayList<>();
         if (includeActiveInMax) {
             ActionEvalResult activeRes = evaluator.evaluate(CalcAttackModeEnum.ACTIVE, null, null,
-                    ZERO, ZERO, priorStack, ZERO, ZERO, true);
+                    ZERO, ZERO, priorStack, ZERO, ZERO, true, false);
             maxActions.add(toActionItem(0, "ACTIVE", "行动前 · 攻击型主动技",
                     HUNDRED, activeRes, activeExpectedFactor, ONE,
                     "最高气力系数；释放后主动Buff作用于本回合反击"));
@@ -646,10 +648,10 @@ public final class TurnMultiActionCalculator {
                                                     SingleActionEvaluator evaluator) {
         if (primaryIsSuper) {
             return evaluator.evaluate(CalcAttackModeEnum.SUPER, null, primarySaBasePct,
-                    primaryTempPct, ZERO, priorStack, primaryStackPerTurn, primaryStackPenalty, includeActiveBuff);
+                    primaryTempPct, ZERO, priorStack, primaryStackPerTurn, primaryStackPenalty, includeActiveBuff, true);
         }
         return evaluator.evaluate(CalcAttackModeEnum.NORMAL, null, null,
-                primaryTempPct, ZERO, priorStack, ZERO, ZERO, includeActiveBuff);
+                primaryTempPct, ZERO, priorStack, ZERO, ZERO, includeActiveBuff, true);
     }
 
     private static TurnActionItemVO toActionItem(int order,
@@ -725,7 +727,8 @@ public final class TurnMultiActionCalculator {
 
     private static BigDecimal resolveFollowUpSaBasePct(PanelCalcRequest req,
                                                        TurnMultiActionConfig cfg,
-                                                       BigDecimal primarySaBasePct) {
+                                                       BigDecimal primarySaBasePct,
+                                                       boolean isLr) {
         if (cfg.getFollowUpSaBaseMultiplierPct() != null) {
             return cfg.getFollowUpSaBaseMultiplierPct();
         }
@@ -734,6 +737,18 @@ public final class TurnMultiActionCalculator {
                     : (req.getSaLevel() != null ? req.getSaLevel() : 20);
             return DokkanMultiplierTable.getSuperAttackBaseMultiplierPct(
                     SuperAttackTierEnum.parse(cfg.getFollowUpSaDamageTier()), lv);
+        }
+        if (isLr) {
+            if (req.getSaLevel() != null && req.getSaLevel() >= 1 && req.getSaLevel() <= 25) {
+                return DokkanMultiplierTable.getSuperAttackBaseMultiplierPct(
+                        SuperAttackTierEnum.COLOSSAL, req.getSaLevel());
+            }
+            if (primarySaBasePct != null && primarySaBasePct.compareTo(new BigDecimal("600")) >= 0) {
+                return new BigDecimal("450");
+            }
+            if (primarySaBasePct != null && primarySaBasePct.compareTo(new BigDecimal("540")) >= 0) {
+                return new BigDecimal("425");
+            }
         }
         return primarySaBasePct != null ? primarySaBasePct : DokkanCalcConstants.DEFAULT_FALLBACK_SA_BASE_PCT;
     }

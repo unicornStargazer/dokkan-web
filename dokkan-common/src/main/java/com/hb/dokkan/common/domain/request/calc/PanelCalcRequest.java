@@ -173,6 +173,11 @@ public class PanelCalcRequest implements Serializable {
     private List<BigDecimal> startOfTurnDefPcts;
 
     /**
+     * 仅行动前生效的 DEF 被动加成列表 %（如「攻击前 DEF +150%」；仅动前与动前受击生效，行动后自动剔除）。
+     **/
+    private List<BigDecimal> preActionOnlyDefPcts;
+
+    /**
      * 前置被动防御固定数值加成。
      **/
     private BigDecimal startOfTurnDefFlat = BigDecimal.ZERO;
@@ -290,6 +295,12 @@ public class PanelCalcRequest implements Serializable {
     private List<BigDecimal> whenAttackingAtkPcts;
 
     /**
+     * 仅单次攻击生效的「暂时使 ATK +X%」被动列表（如「[!1] 若攻击时只有1名敌人，暂时使ATK500%」；
+     * 仅计入触发该被动的单次攻击/多动首动，同回合后续追击与反击自动剔除）。
+     **/
+    private List<BigDecimal> singleAttackOnlyAtkPcts;
+
+    /**
      * 后置被动攻击固定数值加成（如极限 LR 知天津饭）。
      **/
     private BigDecimal whenAttackingAtkFlat = BigDecimal.ZERO;
@@ -337,14 +348,14 @@ public class PanelCalcRequest implements Serializable {
     private Integer saBoostNodes = 0;
 
     /**
-     * 本次必杀临时攻击提升 %（如 1 回合 30 / 50 / 100；普攻时为已生效的 1 回合提升）。
+     * 本次必杀临时攻击提升 %（如 1 回合 30 / 50 / 100；未传且传了 cardId 时自动从必杀文本解析）。
      **/
-    private BigDecimal saTempAtkPct = BigDecimal.ZERO;
+    private BigDecimal saTempAtkPct;
 
     /**
-     * 自身每层必杀叠攻 %（如 20 / 30 / 50 / 67）。
+     * 自身每层必杀叠攻 %（永久或 > 2 回合跨回合叠攻，如 20 / 30 / 50 / 100；未传且传了 cardId 时自动从必杀文本解析）。
      **/
-    private BigDecimal saStackAtkPerTurnPct = BigDecimal.ZERO;
+    private BigDecimal saStackAtkPerTurnPct;
 
     /**
      * 必杀叠攻层数（普通必杀传含本次在内的总层数；主动技 / 普攻 / 反击传已释放的层数）。
