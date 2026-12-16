@@ -160,6 +160,8 @@ public class CardStatCalcService {
         DamageOutcomeVO dealtOutcome = null;
         DamageOutcomeVO preActionTakenOutcome = null;
         DamageOutcomeVO takenOutcome = null;
+        DamageOutcomeVO bossNormalOutcome = null;
+        DamageOutcomeVO bossSuperOutcome = null;
         if (mode == DamageCalcModeEnum.DEALT || mode == DamageCalcModeEnum.BOTH) {
             DamageDealtInput dealtInput = request.getDealt();
             if (dealtInput == null) {
@@ -174,7 +176,23 @@ public class CardStatCalcService {
                 throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR, "计算承受伤害时 preActionTaken 或 taken 至少填一项");
             }
             if (preActionInput != null) {
-                preActionTakenOutcome = DamageSettlementCalculator.calculateDamageTaken(preActionInput, playerProp, enemyProp);
+                if (Boolean.TRUE.equals(preActionInput.getBossPreActionPair())) {
+                    // Boss 动前双攻击场景：同一动前防御参数下分别推导普攻与必杀承伤
+                    if (preActionInput.getEnemyAttackPanel() != null) {
+                        throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR,
+                                "bossPreActionPair 模式不支持 enemyAttackPanel 直传，请改用 enemyBaseNormalAtk/enemyBaseSuperAtk 推导");
+                    }
+                    DamageTakenInput normalInput = JsonUtils.json2Object(JsonUtils.object2Json(preActionInput), DamageTakenInput.class);
+                    normalInput.setEnemyAttackType(DokkanCalcConstants.ENEMY_ATTACK_NORMAL);
+                    DamageTakenInput superInput = JsonUtils.json2Object(JsonUtils.object2Json(preActionInput), DamageTakenInput.class);
+                    superInput.setEnemyAttackType(DokkanCalcConstants.ENEMY_ATTACK_SUPER);
+                    superInput.setBossPreActionPair(false);
+                    bossNormalOutcome = DamageSettlementCalculator.calculateDamageTaken(normalInput, playerProp, enemyProp);
+                    bossSuperOutcome = DamageSettlementCalculator.calculateDamageTaken(superInput, playerProp, enemyProp);
+                    preActionTakenOutcome = bossSuperOutcome;
+                } else {
+                    preActionTakenOutcome = DamageSettlementCalculator.calculateDamageTaken(preActionInput, playerProp, enemyProp);
+                }
             }
             if (postActionInput != null) {
                 takenOutcome = DamageSettlementCalculator.calculateDamageTaken(postActionInput, playerProp, enemyProp);
@@ -188,6 +206,8 @@ public class CardStatCalcService {
         responseBuilder.dealtResult(dealtOutcome);
         responseBuilder.preActionTakenResult(preActionTakenOutcome);
         responseBuilder.takenResult(takenOutcome);
+        responseBuilder.bossNormalResult(bossNormalOutcome);
+        responseBuilder.bossSuperResult(bossSuperOutcome);
         return responseBuilder.build();
     }
 
