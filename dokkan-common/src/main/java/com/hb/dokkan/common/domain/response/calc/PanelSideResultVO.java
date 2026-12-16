@@ -40,12 +40,17 @@ public class PanelSideResultVO implements Serializable {
     private Boolean usedStepOrder;
 
     /**
+     * 反击模式下的显示 ATK（未乘反击倍率，带入伤害结算时先扣敌防再乘反击倍率）。
+     **/
+    private Long counterDisplayAtk;
+
+    /**
      * 反击倍率（仅反击模式且传入反击档位时返回）。
      **/
     private BigDecimal counterMultiplier;
 
     /**
-     * 暴击反击参考值 = 显示 ATK * 反击倍率（仅反击模式返回）。
+     * 反击实际伤害面板 = 显示 ATK * 反击倍率（仅反击模式返回）。
      **/
     private Long counterCritReferenceValue;
 

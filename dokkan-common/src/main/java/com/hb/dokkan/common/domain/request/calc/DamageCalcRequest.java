@@ -38,7 +38,12 @@ public class DamageCalcRequest implements Serializable {
     private DamageDealtInput dealt;
 
     /**
-     * 防御承受伤害入参（mode 为 TAKEN 或 BOTH 时必填）。
+     * 动前防御承受伤害入参（可选：传入动前防御面板及动前生效的减伤/格挡，包含仅行动前生效的减伤）。
+     **/
+    private DamageTakenInput preActionTaken;
+
+    /**
+     * 动后（或常规单档）防御承受伤害入参（mode 为 TAKEN 或 BOTH 时，taken 与 preActionTaken 至少填一项）。
      **/
     private DamageTakenInput taken;
 }

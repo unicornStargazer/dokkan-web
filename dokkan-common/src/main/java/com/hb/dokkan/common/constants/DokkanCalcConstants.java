@@ -3,10 +3,13 @@ package com.hb.dokkan.common.constants;
 import java.math.BigDecimal;
 
 /**
- * 卡片数值计算模块领域常量，统一维护精度、倍率默认值、边界值与字段键名。
+ * @Description 统一维护面板与伤害的精度、倍率默认值、边界值与字段键名。
+ * @Author stargazer
+ * @Date 2026/12/16
  **/
 public final class DokkanCalcConstants {
 
+    /** 仅作为计算领域常量命名空间。 */
     private DokkanCalcConstants() {
     }
 
@@ -25,8 +28,12 @@ public final class DokkanCalcConstants {
      **/
     public static final int MULTIPLIER_DISPLAY_SCALE = 4;
 
+    /** 百分比与小数间的换算基数。 */
     public static final BigDecimal HUNDRED = new BigDecimal("100");
+    /** 格挡系数及潜力追击分支各自的权重。 */
     public static final BigDecimal HALF = new BigDecimal("0.5");
+    /** 概率说明文本中的百分比小数位数。 */
+    public static final int CHANCE_NOTE_SCALE = 1;
 
     /**
      * UR 极限 Z 觉醒白值成长系数。
@@ -84,6 +91,28 @@ public final class DokkanCalcConstants {
     public static final BigDecimal DEFAULT_ACTIVE_BASE_PCT = new BigDecimal("550");
     public static final BigDecimal DEFAULT_FALLBACK_SA_BASE_PCT = new BigDecimal("505");
 
+    /** 未提供技能等级时使用的 UR 基础必杀等级上限。 */
+    public static final int UR_BASE_SA_LEVEL = 10;
+    /** UR 极限觉醒后的必杀等级上限。 */
+    public static final int UR_EZA_SA_LEVEL = 15;
+    /** LR 基础必杀等级上限，也是追击档位的默认等级。 */
+    public static final int LR_BASE_SA_LEVEL = 20;
+    /** LR 极限觉醒后的必杀等级上限。 */
+    public static final int LR_EZA_SA_LEVEL = 25;
+    /** 未指定等级时，从主必杀倍率推断 LR 极限追击的下限。 */
+    public static final BigDecimal LR_EZA_PRIMARY_THRESHOLD = new BigDecimal("600");
+    /** 未指定等级时，从主必杀倍率推断 LR 基础追击的下限。 */
+    public static final BigDecimal LR_BASE_PRIMARY_THRESHOLD = new BigDecimal("540");
+
+    /** 被动文本中自身无法攻击的描述，兼容简繁体与英文。 */
+    public static final String CANNOT_ATTACK_REGEX = "(?:(?:无法|無法|不能)(?:进行|進行|发动|發動)?攻[击擊]|(?i)\\bcannot\\s+attack\\b)";
+    /** 对敌方施加的无法攻击效果不限制自己。 */
+    public static final String ENEMY_TARGET_REGEX = "[敌敵]|(?i)\\b(?:enemy|enemies|target)\\b";
+    /** 被动描述中的格式占位符。 */
+    public static final String PASSIVE_MARKUP_REGEX = "\\{[^}]+}";
+    /** 判断作用目标时的分句边界。 */
+    public static final String PASSIVE_CLAUSE_REGEX = "[\\r\\n，,。；;、]+";
+
     /**
      * 等效面板与属性修正系数。
      **/
@@ -92,6 +121,15 @@ public final class DokkanCalcConstants {
     public static final BigDecimal CRIT_EFFECTIVE_FACTOR = new BigDecimal("1.875");
     public static final BigDecimal GUARD_ALL_TYPE_BASE = new BigDecimal("0.8");
     public static final BigDecimal ENEMY_CRIT_ATK_FACTOR = new BigDecimal("1.5");
+
+    /** 同阵营时进攻方天然克制的属性倍率。 */
+    public static final BigDecimal SAME_CAMP_ADVANTAGE = new BigDecimal("1.25");
+    /** 同阵营时进攻方被克制的属性倍率。 */
+    public static final BigDecimal SAME_CAMP_DISADVANTAGE = new BigDecimal("0.9");
+    /** 不同阵营之间平属性的攻击倍率。 */
+    public static final BigDecimal OPPOSING_CAMP_NEUTRAL = new BigDecimal("1.15");
+    /** 完整属性编码的个位表示五色。 */
+    public static final int PROP_COLOR_RADIX = 10;
 
     /**
      * 伤害结算随机数区间（1.00 ~ 1.03）与最低伤害阈值。

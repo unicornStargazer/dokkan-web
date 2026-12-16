@@ -1,321 +1,217 @@
 package com.hb.dokkan.service.calc;
 
 import com.hb.dokkan.common.constants.DokkanCalcConstants;
-import com.hb.dokkan.common.constants.ExceptionErrorCode;
 import com.hb.dokkan.common.domain.request.calc.DamageDealtInput;
 import com.hb.dokkan.common.domain.request.calc.DamageTakenInput;
 import com.hb.dokkan.common.domain.response.calc.CalcStepVO;
 import com.hb.dokkan.common.domain.response.calc.DamageOutcomeVO;
-import com.hb.dokkan.common.exception.domain.DokkanBizException;
+import com.hb.dokkan.common.enums.calc.CalcStepEnum;
+import com.hb.dokkan.service.calc.TypeEffectivenessCalculator.ModifierResult;
+import com.hb.dokkan.service.calc.TypeEffectivenessCalculator.ParsedProp;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.List;
 
-import static com.hb.dokkan.service.calc.CalcMathHelper.buildStep;
-import static com.hb.dokkan.service.calc.CalcMathHelper.floorLong;
-import static com.hb.dokkan.service.calc.CalcMathHelper.fmt;
-import static com.hb.dokkan.service.calc.CalcMathHelper.isNonZero;
-import static com.hb.dokkan.service.calc.CalcMathHelper.nonNegative;
-import static com.hb.dokkan.service.calc.CalcMathHelper.nz;
-import static com.hb.dokkan.service.calc.CalcMathHelper.pctToMultiplier;
-import static com.hb.dokkan.service.calc.CalcMathHelper.sumPcts;
-import static com.hb.dokkan.service.calc.CalcMathHelper.validatePotentialLevel;
+import static com.hb.dokkan.service.calc.CalcMathHelper.*;
 
 /**
- * 攻击造成伤害（我方 -> 敌方）与防御承受伤害（敌方 -> 我方）领域结算器。
- * 规则对应 dokkan-stat-calc Skill 第 3、4 节：
- * 造成/承受伤害 = ((攻击面板 × (1 - 减伤率) × 属性系数 × 随机数[1.00~1.03]) - 生效防御) × 格挡系数。
- **/
-public final class DamageSettlementCalculator {
+ * @Description 双向伤害结算模板。方向策略提供面板与特殊规则，共用减伤、属性、防御、格挡和最低伤害算法。
+ * @Author stargazer
+ * @Date 2026/12/16
+ */
+public abstract class DamageSettlementCalculator {
+    /** 每次结算独立的攻击面板、受击方减伤、属性修正和进攻方气力。 */
+    record Attack(BigDecimal panel, BigDecimal reduction, ModifierResult modifiers, int ki) {
+    }
 
-    private DamageSettlementCalculator() {
+    /** 减伤和属性只算一次，三个随机档位复用同一份精确结果。 */
+    private record Hit(BigDecimal afterType, BigDecimal defense, BigDecimal guard, boolean ignoreDefense) {
+    }
+
+    /** 保持原精度直到分别判断各档位是否触发最低伤害。 */
+    private record Range(BigDecimal min, BigDecimal average, BigDecimal max) {
+    }
+
+    final List<CalcStepVO> steps = new ArrayList<>();
+    private final CalcStepEnum reductionStep;
+    private final CalcStepEnum typeStep;
+
+    /** 两个方向使用不同的明细名称和减伤说明。 */
+    DamageSettlementCalculator(CalcStepEnum reductionStep, CalcStepEnum typeStep) {
+        this.reductionStep = reductionStep;
+        this.typeStep = typeStep;
     }
 
     /**
-     * 结算我方攻击敌方时的伤害区间与逐步明细。
-     *
-     * @param input      我方进攻与敌方受击参数
-     * @param playerProp 解析后的我方属性与阵营
-     * @param enemyProp  解析后的敌方属性与阵营
-     * @return 伤害区间（最低/平均/最高）及结算步骤
-     **/
-    public static DamageOutcomeVO calculateDamageDealt(DamageDealtInput input,
-                                                       TypeEffectivenessCalculator.ParsedProp playerProp,
-                                                       TypeEffectivenessCalculator.ParsedProp enemyProp) {
-        if (input.getPlayerAttackPanel() == null || input.getPlayerAttackPanel().compareTo(BigDecimal.ZERO) <= 0) {
-            throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR, "我方攻击面板(playerAttackPanel)必须大于 0");
-        }
-        int atkNodes = validatePotentialLevel(input.getTypeAtkBoostLevel(), "属性攻击提升等级(typeAtkBoostLevel)");
-        BigDecimal enemyDrPct = nz(input.getEnemyDamageReductionPct());
-        BigDecimal enemyDef = nz(input.getEnemyDefense());
-        boolean dokkanMode = input.getDokkanModeNodes() != null;
-        BigDecimal dokkanMult = dokkanMode ? DokkanMultiplierTable.getDokkanModeMultiplier(input.getDokkanModeNodes()) : null;
-        // Dokkan Mode 攻击必定触发暴击
-        boolean effectiveCritical = dokkanMode || Boolean.TRUE.equals(input.getCritical());
-        BigDecimal counterMult = input.getCounterMultiplier();
-        if (counterMult != null && counterMult.compareTo(BigDecimal.ZERO) <= 0) {
-            throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR, "反击倍率必须大于 0");
-        }
-
-        TypeEffectivenessCalculator.ModifierResult mod = TypeEffectivenessCalculator.resolvePlayerAttack(
-                playerProp, enemyProp, atkNodes, effectiveCritical,
-                Boolean.TRUE.equals(input.getEffectiveAgainstAllTypes()),
-                Boolean.TRUE.equals(input.getDisableGuard()));
-
-        BigDecimal effectiveDef = mod.isIgnoreDefense() ? BigDecimal.ZERO : enemyDef;
-        BigDecimal drFactor = nonNegative(BigDecimal.ONE.subtract(
-                enemyDrPct.divide(DokkanCalcConstants.HUNDRED, DokkanCalcConstants.CALC_SCALE, RoundingMode.HALF_UP)));
-
-        List<CalcStepVO> steps = new ArrayList<>();
-        BigDecimal afterDr = input.getPlayerAttackPanel().multiply(drFactor);
-        steps.add(buildStep("DR", "敌方减伤修正", drFactor, null,
-                String.format("攻击面板 %s × (1 - %s%%) = %s", fmt(input.getPlayerAttackPanel()), fmt(enemyDrPct), fmt(afterDr)),
-                afterDr));
-
-        BigDecimal afterType = afterDr.multiply(mod.getTypeModifier());
-        steps.add(buildStep("TYPE", "属性系数修正", mod.getTypeModifier(), null, mod.getFormulaDetail(), afterType));
-
-        BigDecimal rawMin = computeSingleDealt(input.getPlayerAttackPanel(), drFactor, mod, effectiveDef,
-                DokkanCalcConstants.RANDOM_MIN, counterMult, dokkanMult);
-        BigDecimal rawAvg = computeSingleDealt(input.getPlayerAttackPanel(), drFactor, mod, effectiveDef,
-                DokkanCalcConstants.RANDOM_AVG, counterMult, dokkanMult);
-        BigDecimal rawMax = computeSingleDealt(input.getPlayerAttackPanel(), drFactor, mod, effectiveDef,
-                DokkanCalcConstants.RANDOM_MAX, counterMult, dokkanMult);
-
-        steps.add(buildStep("DEF_GUARD", "扣除敌方防御与格挡", mod.getGuardModifier(), null,
-                String.format("生效敌方防御 = %s，格挡系数 = %s%s%s",
-                        fmt(effectiveDef), fmt(mod.getGuardModifier()),
-                        counterMult != null ? String.format("，反击倍率 = ×%s", fmt(counterMult)) : "",
-                        dokkanMult != null ? String.format("，Dokkan %d节点 = ×%s", input.getDokkanModeNodes(), fmt(dokkanMult)) : ""),
-                rawMin));
-
-        int attackerKi = input.getAttackerKi() == null ? DokkanCalcConstants.UR_MAX_KI : input.getAttackerKi();
-        return finalizeDamageOutcome(rawMin, rawAvg, rawMax, enemyDrPct, effectiveDef, null,
-                dokkanMult, mod, attackerKi, steps);
+     * 结算我方进攻。
+     * @param input 进攻和敌方防御参数
+     * @param player 我方属性
+     * @param enemy 敌方属性
+     * @return 造成伤害区间及步骤
+     */
+    public static DamageOutcomeVO calculateDamageDealt(DamageDealtInput input, ParsedProp player, ParsedProp enemy) {
+        DamageSettlementCalculator strategy = new DealtDamageStrategy(input, player, enemy);
+        DamageOutcomeVO outcome = strategy.settle();
+        return outcome;
     }
 
     /**
-     * 结算敌方攻击我方时的承伤区间与逐步明细（含敌方面板推导、降攻、全加算减伤、全属性格挡与敌方暴击）。
-     *
-     * @param input      我方防御与敌方进攻参数
-     * @param playerProp 解析后的我方属性与阵营
-     * @param enemyProp  解析后的敌方属性与阵营
-     * @return 承伤区间、敌方最终攻击面板及结算步骤
-     **/
-    public static DamageOutcomeVO calculateDamageTaken(DamageTakenInput input,
-                                                       TypeEffectivenessCalculator.ParsedProp playerProp,
-                                                       TypeEffectivenessCalculator.ParsedProp enemyProp) {
-        if (input.getPlayerDefensePanel() == null || input.getPlayerDefensePanel().compareTo(BigDecimal.ZERO) < 0) {
-            throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR, "我方防御面板(playerDefensePanel)不能为空且不能为负数");
-        }
-        int defNodes = validatePotentialLevel(input.getTypeDefBoostLevel(), "属性防御提升等级(typeDefBoostLevel)");
-        boolean guardAll = Boolean.TRUE.equals(input.getGuardAll());
-        boolean enemyCrit = Boolean.TRUE.equals(input.getEnemyCritical());
-        BigDecimal critDefIgnorePct = enemyCrit ? nz(input.getEnemyCritDefIgnorePct()) : BigDecimal.ZERO;
-
-        List<CalcStepVO> steps = new ArrayList<>();
-        BigDecimal enemyAtkPanel = resolveEnemyAttackPanel(input, steps);
-
-        if (enemyCrit) {
-            enemyAtkPanel = enemyAtkPanel.multiply(DokkanCalcConstants.ENEMY_CRIT_ATK_FACTOR);
-            steps.add(buildStep("ENEMY_CRIT_ATK", "敌方暴击攻击提升", DokkanCalcConstants.ENEMY_CRIT_ATK_FACTOR, null,
-                    String.format("敌方暴击先令攻击面板 ×1.5 = %s", fmt(enemyAtkPanel)), enemyAtkPanel));
-        }
-
-        TypeEffectivenessCalculator.ModifierResult mod = TypeEffectivenessCalculator.resolveEnemyAttack(
-                enemyProp, playerProp, defNodes, guardAll, enemyCrit);
-
-        // 我方所有减伤来源一律加算
-        BigDecimal totalDrPct = sumPcts(input.getPlayerDamageReductionPcts());
-        BigDecimal drFactor = nonNegative(BigDecimal.ONE.subtract(
-                totalDrPct.divide(DokkanCalcConstants.HUNDRED, DokkanCalcConstants.CALC_SCALE, RoundingMode.HALF_UP)));
-        BigDecimal afterDr = enemyAtkPanel.multiply(drFactor);
-        steps.add(buildStep("PLAYER_DR", "我方减伤（全加算）", drFactor, null,
-                String.format("总减伤 = %s%%，减伤后 = %s", fmt(totalDrPct), fmt(afterDr)), afterDr));
-
-        BigDecimal afterType = afterDr.multiply(mod.getTypeModifier());
-        steps.add(buildStep("TYPE", "属性与格挡修正", mod.getTypeModifier(), null, mod.getFormulaDetail(), afterType));
-
-        BigDecimal effectiveDef = input.getPlayerDefensePanel();
-        if (enemyCrit && isNonZero(critDefIgnorePct)) {
-            BigDecimal remainRatio = nonNegative(BigDecimal.ONE.subtract(
-                    critDefIgnorePct.divide(DokkanCalcConstants.HUNDRED, DokkanCalcConstants.CALC_SCALE, RoundingMode.HALF_UP)));
-            effectiveDef = effectiveDef.multiply(remainRatio);
-            steps.add(buildStep("ENEMY_CRIT_DEF", "敌方暴击扣除我方防御", remainRatio, null,
-                    String.format("原始防御 %s 扣除 %s%% -> 生效防御 %s",
-                            fmt(input.getPlayerDefensePanel()), fmt(critDefIgnorePct), fmt(effectiveDef)), effectiveDef));
-        }
-
-        BigDecimal rawMin = enemyAtkPanel.multiply(drFactor).multiply(mod.getTypeModifier())
-                .multiply(DokkanCalcConstants.RANDOM_MIN).subtract(effectiveDef).multiply(mod.getGuardModifier());
-        BigDecimal rawAvg = enemyAtkPanel.multiply(drFactor).multiply(mod.getTypeModifier())
-                .multiply(DokkanCalcConstants.RANDOM_AVG).subtract(effectiveDef).multiply(mod.getGuardModifier());
-        BigDecimal rawMax = enemyAtkPanel.multiply(drFactor).multiply(mod.getTypeModifier())
-                .multiply(DokkanCalcConstants.RANDOM_MAX).subtract(effectiveDef).multiply(mod.getGuardModifier());
-
-        return finalizeDamageOutcome(rawMin, rawAvg, rawMax, totalDrPct, effectiveDef,
-                floorLong(enemyAtkPanel), null, mod, DokkanCalcConstants.BOSS_DEFAULT_KI, steps);
+     * 结算敌方进攻。
+     * @param input 防御和敌方攻击参数
+     * @param player 我方属性
+     * @param enemy 敌方属性
+     * @return 承伤区间、敌方攻击面板及步骤
+     */
+    public static DamageOutcomeVO calculateDamageTaken(DamageTakenInput input, ParsedProp player, ParsedProp enemy) {
+        String type = input.getEnemyAttackType();
+        DamageOutcomeVO outcome = calculateDamageTaken(input, player, enemy, type);
+        return outcome;
     }
 
-    private static BigDecimal computeSingleDealt(BigDecimal atkPanel,
-                                                 BigDecimal drFactor,
-                                                 TypeEffectivenessCalculator.ModifierResult mod,
-                                                 BigDecimal effectiveDef,
-                                                 BigDecimal randomFactor,
-                                                 BigDecimal counterMult,
-                                                 BigDecimal dokkanMult) {
-        BigDecimal beforeDef = atkPanel.multiply(drFactor).multiply(mod.getTypeModifier()).multiply(randomFactor);
-        BigDecimal result = mod.isIgnoreDefense()
-                ? beforeDef
-                : beforeDef.subtract(effectiveDef).multiply(mod.getGuardModifier());
-        if (counterMult != null) {
-            result = result.multiply(counterMult);
-        }
-        if (dokkanMult != null) {
-            result = result.multiply(dokkanMult);
-        }
-        return result;
+    /** Boss 动前双攻击可独立指定普攻或必杀，输入对象始终只读。 */
+    static DamageOutcomeVO calculateDamageTaken(DamageTakenInput input, ParsedProp player, ParsedProp enemy, String type) {
+        DamageSettlementCalculator strategy = new TakenDamageStrategy(input, player, enemy, type);
+        DamageOutcomeVO outcome = strategy.settle();
+        return outcome;
     }
 
-    /**
-     * 统一处理最低伤害阈值判定与随机数区间输出。
-     **/
-    private static DamageOutcomeVO finalizeDamageOutcome(BigDecimal rawMin,
-                                                         BigDecimal rawAvg,
-                                                         BigDecimal rawMax,
-                                                         BigDecimal totalDrPct,
-                                                         BigDecimal effectiveDef,
-                                                         Long resolvedEnemyAtk,
-                                                         BigDecimal dokkanMult,
-                                                         TypeEffectivenessCalculator.ModifierResult mod,
-                                                         int attackerKi,
-                                                         List<CalcStepVO> steps) {
-        long[] minRange = DokkanMultiplierTable.getMinDamageRange(attackerKi);
-        boolean drFullBlock = totalDrPct.compareTo(DokkanCalcConstants.HUNDRED) >= 0;
-        boolean triggered = drFullBlock || rawMin.compareTo(DokkanCalcConstants.MIN_DAMAGE_THRESHOLD) < 0;
+    /** 固定结算顺序，方向特有的倍率在最低伤害判断前应用，次数在取整后累计。 */
+    private DamageOutcomeVO settle() {
+        Attack attack = prepare();
+        ModifierResult modifiers = attack.modifiers;
+        BigDecimal type = modifiers.getTypeModifier();
+        BigDecimal guard = modifiers.getGuardModifier();
+        boolean ignore = modifiers.isIgnoreDefense();
+        // 先减伤再乘属性，敌方暴击扣防的步骤位于属性之后。
+        BigDecimal afterDr = reduce(attack);
+        BigDecimal afterType = afterDr.multiply(type);
+        String detail = modifiers.getFormulaDetail();
+        record(typeStep, type, detail, afterType);
+        BigDecimal defense = effectiveDefense(ignore);
+        Hit hit = new Hit(afterType, defense, guard, ignore);
 
-        long minDamage;
-        long avgDamage;
-        long maxDamage;
-        if (drFullBlock || rawMax.compareTo(DokkanCalcConstants.MIN_DAMAGE_THRESHOLD) < 0) {
-            minDamage = minRange[0];
-            maxDamage = minRange[1];
-            avgDamage = (minRange[0] + minRange[1]) / 2;
-            steps.add(buildStep("MIN_DAMAGE", "触发最低伤害机制（不破防）", null, null,
-                    String.format("计算结果低于 150 或减伤 ≥100%%，进攻方 %d 气对应最低伤害区间：%d ~ %d",
-                            attackerKi, minDamage, maxDamage),
-                    BigDecimal.valueOf(avgDamage)));
+        // 随机数在扣防之前生效，三个档位分别按同一公式结算。
+        BigDecimal min = damage(hit, DokkanCalcConstants.RANDOM_MIN);
+        BigDecimal avg = damage(hit, DokkanCalcConstants.RANDOM_AVG);
+        BigDecimal max = damage(hit, DokkanCalcConstants.RANDOM_MAX);
+        Range raw = new Range(min, avg, max);
+        DamageOutcomeVO outcome = new DamageOutcomeVO();
+        String relation = modifiers.getRelationDescription();
+        outcome.setRelationDescription(relation);
+        outcome.setTypeModifier(type);
+        outcome.setGuardModifier(guard);
+        outcome.setTotalDamageReductionPct(attack.reduction);
+        outcome.setEffectiveDefense(defense);
+        outcome.setSteps(steps);
+        beforeRounding(outcome, attack, min);
+        applyMinimum(outcome, attack, hit, raw);
+        afterRounding(outcome);
+        return outcome;
+    }
+
+    /** 减伤超过百分之百时攻击归零，明细保留原始减伤值。 */
+    private BigDecimal reduce(Attack attack) {
+        BigDecimal factor = remainingRatio(attack.reduction);
+        BigDecimal original = attack.panel;
+        BigDecimal reduced = original.multiply(factor);
+        String pct = fmt(attack.reduction);
+        String amount = fmt(reduced);
+        String detail;
+        if (reductionStep == CalcStepEnum.DR) {
+            String panel = fmt(attack.panel);
+            detail = "攻击面板 " + panel + " × (1 - " + pct + "%) = " + amount;
         } else {
-            minDamage = rawMin.compareTo(DokkanCalcConstants.MIN_DAMAGE_THRESHOLD) < 0 ? minRange[0] : floorLong(rawMin);
-            avgDamage = rawAvg.compareTo(DokkanCalcConstants.MIN_DAMAGE_THRESHOLD) < 0 ? (minRange[0] + minRange[1]) / 2 : floorLong(rawAvg);
-            maxDamage = floorLong(rawMax);
-            steps.add(buildStep("RANDOM", "随机数区间 (1.00 ~ 1.03)", null, null,
-                    String.format("扣除防御 %s 并 ×格挡 %s 后：下限=%d，均值=%d，上限=%d",
-                            fmt(effectiveDef), fmt(mod.getGuardModifier()), minDamage, avgDamage, maxDamage),
-                    BigDecimal.valueOf(avgDamage)));
+            detail = "总减伤 = " + pct + "%，减伤后 = " + amount;
         }
+        record(reductionStep, factor, detail, reduced);
+        return reduced;
+    }
 
-        return DamageOutcomeVO.builder()
-                .minDamage(minDamage)
-                .avgDamage(avgDamage)
-                .maxDamage(maxDamage)
-                .minDamageTriggered(triggered)
-                .relationDescription(mod.getRelationDescription())
-                .typeModifier(mod.getTypeModifier())
-                .guardModifier(mod.getGuardModifier())
-                .totalDamageReductionPct(totalDrPct)
-                .effectiveDefense(effectiveDef)
-                .resolvedEnemyAttackPanel(resolvedEnemyAtk)
-                .dokkanMultiplier(dokkanMult)
-                .steps(steps)
-                .build();
+    /** 我方暴击同时跳过防御与格挡，特殊倍率在格挡之后应用。 */
+    private BigDecimal damage(Hit hit, BigDecimal random) {
+        BigDecimal afterType = hit.afterType;
+        BigDecimal amount = afterType.multiply(random);
+        if (!hit.ignoreDefense) {
+            amount = amount.subtract(hit.defense);
+            amount = amount.multiply(hit.guard);
+        }
+        BigDecimal adjusted = adjust(amount);
+        return adjusted;
     }
 
     /**
-     * 按 Skill 4.1 与 4.2 推导敌方攻击面板（含必杀倍率、机制独立乘区、必杀降攻与其他来源降攻）。
-     **/
-    private static BigDecimal resolveEnemyAttackPanel(DamageTakenInput input, List<CalcStepVO> steps) {
-        if (input.getEnemyAttackPanel() != null) {
-            if (input.getEnemyAttackPanel().compareTo(BigDecimal.ZERO) <= 0) {
-                throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR, "敌方攻击面板(enemyAttackPanel)必须大于 0");
-            }
-            steps.add(buildStep("ENEMY_ATK", "敌方攻击面板(直传)", null, null,
-                    "直接使用传入的敌方攻击面板 = " + fmt(input.getEnemyAttackPanel()), input.getEnemyAttackPanel()));
-            return input.getEnemyAttackPanel();
-        }
-
-        BigDecimal baseNormal = input.getEnemyBaseNormalAtk();
-        if (baseNormal == null || baseNormal.compareTo(BigDecimal.ZERO) <= 0) {
-            throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR,
-                    "未传 enemyAttackPanel 时必须提供大于 0 的敌方基础普攻(enemyBaseNormalAtk)");
-        }
-        boolean isSuper = DokkanCalcConstants.ENEMY_ATTACK_SUPER.equalsIgnoreCase(input.getEnemyAttackType());
-        BigDecimal superRaisePct = nz(input.getEnemySuperAtkRaisePct());
-        BigDecimal saAtkDownPct = sumPcts(input.getEnemySaAtkDownPcts());
-        BigDecimal current;
-
-        if (isSuper) {
-            if (input.getEnemyBaseSuperAtk() == null || input.getEnemyBaseSuperAtk().compareTo(BigDecimal.ZERO) <= 0) {
-                throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR, "计算敌方必杀时必须提供基础必杀数值(enemyBaseSuperAtk)");
-            }
-            BigDecimal baseRatio = input.getEnemyBaseSuperAtk().divide(baseNormal, DokkanCalcConstants.CALC_SCALE, RoundingMode.HALF_UP);
-            BigDecimal effectiveRatio = nonNegative(baseRatio
-                    .add(superRaisePct.divide(DokkanCalcConstants.HUNDRED, DokkanCalcConstants.CALC_SCALE, RoundingMode.HALF_UP))
-                    .subtract(saAtkDownPct.divide(DokkanCalcConstants.HUNDRED, DokkanCalcConstants.CALC_SCALE, RoundingMode.HALF_UP)));
-            current = baseNormal.multiply(effectiveRatio);
-            steps.add(buildStep("ENEMY_SA", "敌方必杀基础面板", effectiveRatio, null,
-                    String.format("普攻 %s × (基础倍率 %s + 必杀提升 %s%% - 必杀降攻 %s%%) = %s",
-                            fmt(baseNormal), fmt(baseRatio), fmt(superRaisePct), fmt(saAtkDownPct), fmt(current)),
-                    current));
+     * 整段不破防时查表替换区间。跨越阈值时仅替换低于阈值的档位。
+     * @param outcome 单次结算结果
+     * @param attack 进攻方气力与减伤参数
+     * @param hit 生效防御、格挡与属性修正后的攻击
+     * @param raw 未取整的三档伤害
+     */
+    private void applyMinimum(DamageOutcomeVO outcome, Attack attack, Hit hit, Range raw) {
+        long[] minimum = DokkanMultiplierTable.getMinDamageRange(attack.ki);
+        long midpoint = (minimum[0] + minimum[1]) / 2;
+        BigDecimal reductionPct = attack.reduction;
+        int reduction = reductionPct.compareTo(DokkanCalcConstants.HUNDRED);
+        boolean blocked = reduction >= 0;
+        boolean low = belowMinimum(raw.min);
+        boolean high = belowMinimum(raw.max);
+        outcome.setMinDamageTriggered(blocked || low);
+        long min = minimum[0];
+        long avg = midpoint;
+        long max = minimum[1];
+        String detail;
+        CalcStepEnum step;
+        if (blocked || high) {
+            step = CalcStepEnum.MIN_DAMAGE;
+            detail = String.format("计算结果低于 150 或减伤 ≥100%%，进攻方 %d 气对应最低伤害区间：%d ~ %d", attack.ki, min, max);
         } else {
-            BigDecimal saRaiseMult = Boolean.TRUE.equals(input.getEnemyHasSuperedThisTurn())
-                    ? pctToMultiplier(superRaisePct) : BigDecimal.ONE;
-            current = baseNormal.multiply(saRaiseMult);
-            steps.add(buildStep("ENEMY_NORMAL", "敌方普攻基础面板", saRaiseMult, null,
-                    Boolean.TRUE.equals(input.getEnemyHasSuperedThisTurn())
-                            ? String.format("普攻 %s × (1 + 必杀后提升 %s%%) = %s", fmt(baseNormal), fmt(superRaisePct), fmt(current))
-                            : String.format("基础普攻 = %s", fmt(current)),
-                    current));
-            if (isNonZero(saAtkDownPct)) {
-                BigDecimal saDownFactor = nonNegative(BigDecimal.ONE.subtract(
-                        saAtkDownPct.divide(DokkanCalcConstants.HUNDRED, DokkanCalcConstants.CALC_SCALE, RoundingMode.HALF_UP)));
-                current = current.multiply(saDownFactor);
-                steps.add(buildStep("ENEMY_SA_ATK_DOWN", "必杀技降攻(普攻生效)", saDownFactor, null,
-                        String.format("普攻无必杀倍率，直接按百分比降低 %s%% -> %s", fmt(saAtkDownPct), fmt(current)), current));
+            step = CalcStepEnum.RANDOM;
+            if (!low) {
+                min = floorLong(raw.min);
             }
-        }
-
-        if (input.getEnemyMechanismBoostPcts() != null) {
-            int idx = 1;
-            for (BigDecimal boostPct : input.getEnemyMechanismBoostPcts()) {
-                if (!isNonZero(boostPct)) {
-                    continue;
-                }
-                BigDecimal mult = pctToMultiplier(boostPct);
-                current = current.multiply(mult);
-                steps.add(buildStep("ENEMY_MECH_" + idx, "敌方战斗机制乘区 #" + idx, mult, null,
-                        String.format("独立乘区 1 + %s%% = %s -> %s", fmt(boostPct), fmt(mult), fmt(current)), current));
-                idx++;
+            boolean middle = belowMinimum(raw.average);
+            if (!middle) {
+                avg = floorLong(raw.average);
             }
+            max = floorLong(raw.max);
+            String defense = fmt(hit.defense);
+            String guard = fmt(hit.guard);
+            detail = String.format("扣除防御 %s 并 ×格挡 %s 后：下限=%d，均值=%d，上限=%d", defense, guard, min, avg, max);
         }
+        outcome.setMinDamage(min);
+        outcome.setAvgDamage(avg);
+        outcome.setMaxDamage(max);
+        BigDecimal amount = BigDecimal.valueOf(avg);
+        record(step, null, detail, amount);
+    }
 
-        if (input.getEnemyOtherAtkDownSources() != null) {
-            int idx = 1;
-            for (BigDecimal downPct : input.getEnemyOtherAtkDownSources()) {
-                if (!isNonZero(downPct)) {
-                    continue;
-                }
-                BigDecimal factor = nonNegative(BigDecimal.ONE.subtract(
-                        downPct.divide(DokkanCalcConstants.HUNDRED, DokkanCalcConstants.CALC_SCALE, RoundingMode.HALF_UP)));
-                current = current.multiply(factor);
-                steps.add(buildStep("ENEMY_ATK_DOWN_" + idx, "非必杀来源降攻 #" + idx, factor, null,
-                        String.format("独立降攻 (1 - %s%%) = %s -> %s", fmt(downPct), fmt(factor), fmt(current)), current));
-                idx++;
-            }
-        }
+    /** 达到阈值即使用实际伤害，只有严格低于阈值才查表替换。 */
+    private boolean belowMinimum(BigDecimal amount) {
+        int compared = amount.compareTo(DokkanCalcConstants.MIN_DAMAGE_THRESHOLD);
+        return compared < 0;
+    }
 
-        return current;
+    /** 追加当前方向的精度统一的明细。 */
+    final void record(CalcStepEnum step, BigDecimal multiplier, String detail, BigDecimal amount) {
+        CalcStepVO entry = buildStep(step, multiplier, detail, amount);
+        steps.add(entry);
+    }
+
+    /** 解析当前攻击的参数与属性。 */
+    abstract Attack prepare();
+
+    /** 计算实际参与扣减的防御。 */
+    abstract BigDecimal effectiveDefense(boolean ignore);
+
+    /** 承伤无需我方反击和 Dokkan 倍率。 */
+    BigDecimal adjust(BigDecimal amount) {
+        return amount;
+    }
+
+    /** 补齐方向独有字段以及取整前步骤。 */
+    abstract void beforeRounding(DamageOutcomeVO outcome, Attack attack, BigDecimal min);
+
+    /** 默认单次结算，无需按次数累计。 */
+    void afterRounding(DamageOutcomeVO outcome) {
     }
 }

@@ -4,6 +4,7 @@ import cn.hutool.core.util.NumberUtil;
 import com.google.common.collect.Lists;
 import com.hb.dokkan.common.constants.CardSyncConstants;
 import com.hb.dokkan.common.domain.dto.cards.CardQueryConditionDTO;
+import com.hb.dokkan.common.domain.request.cards.CardAliasUpdateRequest;
 import com.hb.dokkan.common.domain.request.cards.CardTagBatchRequest;
 import com.hb.dokkan.common.domain.dto.cards.CardQueryOptionDTO;
 import com.hb.dokkan.common.domain.po.es.cards.CardEsPO;
@@ -305,5 +306,12 @@ public class DokkanCardService{
      **/
     public int batchUpdateTags(CardTagBatchRequest request) {
         return syncDataService.batchUpdateTags(request);
+    }
+
+    /**
+     * 更新单张卡片社区外号/别名，提交 MySQL 后刷新对应 ES。
+     **/
+    public String updateAliases(CardAliasUpdateRequest request) {
+        return syncDataService.updateAliases(request);
     }
 }

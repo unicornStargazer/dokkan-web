@@ -252,6 +252,38 @@ public class CardStatCalcServiceTest {
     }
 
     /**
+     * Boss 动前双攻击场景：同一防御参数下同时返回普攻与必杀承伤结果。
+     **/
+    @Test
+    public void bossPreActionPairReturnsNormalAndSuperOutcomes() {
+        DamageCalcRequest req = new DamageCalcRequest();
+        req.setMode("TAKEN");
+        req.setPlayerPropType("超技");
+        req.setEnemyPropType("超速");
+        DamageTakenInput preActionTaken = new DamageTakenInput();
+        preActionTaken.setBossPreActionPair(true);
+        preActionTaken.setEnemyBaseNormalAtk(new BigDecimal("600000"));
+        preActionTaken.setEnemyBaseSuperAtk(new BigDecimal("1320000"));
+        preActionTaken.setEnemySuperAtkRaisePct(new BigDecimal("80"));
+        preActionTaken.setEnemyMechanismBoostPcts(List.of(new BigDecimal("50"), new BigDecimal("50")));
+        preActionTaken.setPlayerDefensePanel(new BigDecimal("1000000"));
+        preActionTaken.setTypeDefBoostLevel(10);
+        preActionTaken.setGuardAll(true);
+        req.setPreActionTaken(preActionTaken);
+
+        DamageCalcResponse res = service.calculateDamage(req);
+        // 必杀：600,000 × (2.2 + 0.8) × 1.5 × 1.5 = 4,050,000；普攻：600,000 × 1.5 × 1.5 = 1,350,000
+        assertEquals(Long.valueOf(4050000L), res.getBossSuperResult().getResolvedEnemyAttackPanel());
+        assertEquals(Long.valueOf(1350000L), res.getBossNormalResult().getResolvedEnemyAttackPanel());
+        // preActionTakenResult 与 bossSuperResult 一致（必杀作为主结果）
+        assertSame(res.getBossSuperResult(), res.getPreActionTakenResult());
+        // 两个结果共享相同防御参数
+        assertEquals(res.getBossNormalResult().getEffectiveDefense(), res.getBossSuperResult().getEffectiveDefense());
+        // 普攻伤害应远低于必杀
+        assertTrue(res.getBossNormalResult().getMaxDamage() < res.getBossSuperResult().getMaxDamage());
+    }
+
+    /**
      * 验证固定数值严格分步顺序、UR 极限白值推导、HP 浮动被动与气力线性插值。
      **/
     @Test
@@ -380,9 +412,23 @@ public class CardStatCalcServiceTest {
         counterReq.setSaExternalAtkPcts(List.of(new BigDecimal("90"))); // 前位 3 层 30%
 
         PanelCalcResponse counterRes = service.calculatePanel(counterReq);
-        assertEquals(Long.valueOf(2077497L), counterRes.getAttackResult().getFinalValue());
+        // 显示 ATK = 2,077,497；实际反击面板 = 2,077,497.xx × 超绝大 3.0 = 6,232,493
+        assertEquals(Long.valueOf(2077497L), counterRes.getAttackResult().getCounterDisplayAtk());
         assertEquals(0, new BigDecimal("3.0").compareTo(counterRes.getAttackResult().getCounterMultiplier()));
+        assertEquals(Long.valueOf(6232493L), counterRes.getAttackResult().getFinalValue());
         assertEquals(Long.valueOf(6232493L), counterRes.getAttackResult().getCounterCritReferenceValue());
+        assertEquals(Long.valueOf(9348740L), counterRes.getAttackResult().getEffectiveAllTypesValue());
+        assertEquals(Long.valueOf(11685925L), counterRes.getAttackResult().getCriticalValue());
+
+        // 纯反击模式指定 5 次反击：一回合极限伤害 = 实际面板(显示 ATK × 3.0) × 5 次
+        TurnMultiActionConfig counterTurnCfg = new TurnMultiActionConfig();
+        counterTurnCfg.setEnabled(true);
+        counterTurnCfg.setNormalCounterCount(5);
+        counterReq.setTurnConfig(counterTurnCfg);
+        PanelCalcResponse multiCounterRes = service.calculatePanel(counterReq);
+        assertNotNull(multiCounterRes.getTurnSummary());
+        assertEquals(5, multiCounterRes.getTurnSummary().getMaxTurn().getActions().size());
+        assertEquals(Long.valueOf(6232493L * 5L), multiCounterRes.getTurnSummary().getMaxTurn().getTotalRawAtk());
 
         // Skill 4.2 混合降攻：必杀降攻 20% + 护士琪琪主动 74% + 被动 30%
         // 敌方普攻 1,000,000，基础必杀 2,200,000（倍率 2.2）
@@ -568,5 +614,79 @@ public class CardStatCalcServiceTest {
         // 12000 * 5.0 * 4.0 = 240000，不叠加攻击时防御和必杀加防
         assertEquals(Long.valueOf(240000L), res.getDefenseBreakdown().getPreAction().getFinalValue());
         assertEquals(Long.valueOf(240000L), res.getDefenseBreakdown().getPostActionGuaranteed().getFinalValue());
+    }
+
+    /**
+     * 验证普攻反击次数纳入回合多动（每次按显示 ATK × 反击倍率计入总面板）以及伤害结算按反击次数汇总总伤害。
+     **/
+    @Test
+    public void normalAttackCountersIncludeCountAndMultiplierInPanelAndDamage() {
+        PanelCalcRequest panelReq = new PanelCalcRequest();
+        panelReq.setCalcDef(false);
+        panelReq.setBaseAtk(20000L);
+        panelReq.setIsLr(true);
+        panelReq.setKi(24);
+        panelReq.setKi12MultiplierPct(new BigDecimal("150"));
+        panelReq.setLeaderAtkPct(new BigDecimal("200"));
+        panelReq.setFriendLeaderAtkPct(new BigDecimal("200"));
+        panelReq.setStartOfTurnAtkPcts(List.of(new BigDecimal("200")));
+        panelReq.setSaDamageTier("MEGA_COLOSSAL");
+        panelReq.setSaLevel(20);
+        panelReq.setSaTempAtkPct(new BigDecimal("50"));
+
+        TurnMultiActionConfig cfg = new TurnMultiActionConfig();
+        cfg.setEnabled(true);
+        cfg.setNormalCounterCount(3);
+        cfg.setNormalCounterTier("TREMENDOUS");
+        cfg.setPotentialAaLevel(10); // 每动 20% 潜力连击，首动 + 3次反击共 4 次掷骰：1 - 0.8^4 = 59.04%
+        panelReq.setTurnConfig(cfg);
+
+        PanelCalcResponse panelRes = service.calculatePanel(panelReq);
+        TurnSummaryVO ts = panelRes.getTurnSummary();
+        assertNotNull(ts);
+        assertEquals(Integer.valueOf(3), ts.getNormalCounterCount());
+        assertEquals(0, new BigDecimal("3.0").compareTo(ts.getSingleCounterMultiplier()));
+        // 白值 20000 * 队长 5 * 前置 3 * 气力 2 = 600,000；首动 50% 临时加攻后普攻显示 ATK = 600,000 * 1.5 = 900,000
+        assertEquals(Long.valueOf(900000L), ts.getSingleCounterDisplayAtk());
+        // 单次超绝大反击等效面板 = 900,000 * 3.0 = 2,700,000
+        assertEquals(Long.valueOf(2700000L), ts.getSingleCounterEffectiveAtk());
+        // 4 次掷骰的潜力追击触发率 = 1 - 0.8^4 = 59.04%
+        assertEquals(0, new BigDecimal("59.04").compareTo(ts.getAaTriggerChanceNormalPct()));
+        // 保底一回合 = 首动必杀 (600,000 * 6.2 = 3,720,000) + 3 * 2,700,000 = 11,820,000
+        assertEquals(4, ts.getGuaranteedTurn().getActions().size());
+        assertEquals(Long.valueOf(11820000L), ts.getGuaranteedTurn().getTotalRawAtk());
+
+        // 伤害结算：单次反击与 3 次反击总伤害对比
+        DamageCalcRequest singleReq = new DamageCalcRequest();
+        singleReq.setMode("DEALT");
+        singleReq.setPlayerPropType("超力");
+        singleReq.setEnemyPropType("极速");
+        DamageDealtInput singleIn = new DamageDealtInput();
+        singleIn.setPlayerAttackPanel(BigDecimal.valueOf(ts.getSingleCounterDisplayAtk()));
+        singleIn.setEnemyDamageReductionPct(new BigDecimal("50"));
+        singleIn.setEnemyDefense(new BigDecimal("100000"));
+        singleIn.setCritical(true);
+        singleIn.setCounterMultiplier(ts.getSingleCounterMultiplier());
+        singleIn.setCounterCount(1);
+        singleReq.setDealt(singleIn);
+
+        DamageCalcRequest tripleReq = new DamageCalcRequest();
+        tripleReq.setMode("DEALT");
+        tripleReq.setPlayerPropType("超力");
+        tripleReq.setEnemyPropType("极速");
+        DamageDealtInput tripleIn = new DamageDealtInput();
+        tripleIn.setPlayerAttackPanel(BigDecimal.valueOf(ts.getSingleCounterDisplayAtk()));
+        tripleIn.setEnemyDamageReductionPct(new BigDecimal("50"));
+        tripleIn.setEnemyDefense(new BigDecimal("100000"));
+        tripleIn.setCritical(true);
+        tripleIn.setCounterMultiplier(ts.getSingleCounterMultiplier());
+        tripleIn.setCounterCount(3);
+        tripleReq.setDealt(tripleIn);
+
+        DamageCalcResponse singleRes = service.calculateDamage(singleReq);
+        DamageCalcResponse tripleRes = service.calculateDamage(tripleReq);
+        assertEquals(Long.valueOf(singleRes.getDealtResult().getMinDamage() * 3), tripleRes.getDealtResult().getMinDamage());
+        assertEquals(Long.valueOf(singleRes.getDealtResult().getAvgDamage() * 3), tripleRes.getDealtResult().getAvgDamage());
+        assertEquals(Long.valueOf(singleRes.getDealtResult().getMaxDamage() * 3), tripleRes.getDealtResult().getMaxDamage());
     }
 }

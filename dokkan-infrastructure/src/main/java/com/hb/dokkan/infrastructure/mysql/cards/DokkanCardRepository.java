@@ -143,4 +143,20 @@ public class DokkanCardRepository extends ServiceImpl<DokkanCardMapper, CardPO> 
                 .set(CardPO::getTagLocked, true).update();
         return cards.size();
     }
+
+    /**
+     * 更新单张卡片的人工外号/别名，返回实际匹配的行数；调用方负责事务与 ES 刷新。
+     **/
+    public int updateAliases(Long cardId, String normalizedAliases) {
+        List<Long> targetIds = List.of(cardId);
+        List<CardPO> cards = lockByCardIds(targetIds);
+        if (cards.isEmpty()) {
+            return 0;
+        }
+        var updater = lambdaUpdate();
+        updater.eq(CardPO::getCardId, cardId);
+        updater.set(CardPO::getAliases, normalizedAliases);
+        updater.update();
+        return cards.size();
+    }
 }

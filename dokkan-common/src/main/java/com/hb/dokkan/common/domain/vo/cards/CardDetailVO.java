@@ -40,6 +40,10 @@ public class CardDetailVO implements Serializable {
      **/
     private String cardName;
     /**
+     * 卡片社区外号/别名（逗号分隔）。
+     **/
+    private String aliases;
+    /**
      * 卡片描述
      **/
     private String title;

@@ -1,604 +1,272 @@
 package com.hb.dokkan.service.calc;
 
 import com.hb.dokkan.common.constants.DokkanCalcConstants;
-import com.hb.dokkan.common.constants.ExceptionErrorCode;
 import com.hb.dokkan.common.domain.request.calc.PanelCalcRequest;
 import com.hb.dokkan.common.domain.request.calc.PassiveFollowUpParam;
 import com.hb.dokkan.common.domain.request.calc.TurnMultiActionConfig;
-import com.hb.dokkan.common.domain.response.calc.ResolvedCardStatsVO;
-import com.hb.dokkan.common.domain.response.calc.TurnActionItemVO;
+import com.hb.dokkan.common.domain.response.calc.DefenseBreakdownVO;
+import com.hb.dokkan.common.domain.response.calc.PanelSideResultVO;
 import com.hb.dokkan.common.domain.response.calc.TurnScenarioSummaryVO;
 import com.hb.dokkan.common.domain.response.calc.TurnSummaryVO;
 import com.hb.dokkan.common.enums.calc.CalcAttackModeEnum;
+import com.hb.dokkan.common.enums.calc.CounterTierEnum;
 import com.hb.dokkan.common.enums.calc.SuperAttackTierEnum;
-import com.hb.dokkan.common.exception.domain.DokkanBizException;
 import com.hb.dokkan.common.utils.StringUtils;
+import com.hb.dokkan.service.calc.AttackPanelCalculator.Bonus;
+import com.hb.dokkan.service.calc.TurnScenarioCalculator.Scenario;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.List;
 
+import static com.hb.dokkan.service.calc.CalcMathHelper.*;
+import static java.math.BigDecimal.ONE;
+import static java.math.BigDecimal.ZERO;
+
 /**
- * 回合多动与等效面板计算器：统一计算保底一回合、通常期望一回合与极限一回合（主动技 + 首动 + 被动追击 + 潜力追击）。
- **/
+ * @Description 解析本次请求的追击槽位、概率和叠攻起点，三个场景共享同一个只读回合计划。
+ * @Author stargazer
+ * @Date 2026/12/16
+ */
 public final class TurnMultiActionCalculator {
+    /** 单个追击位置的触发概率和触发后的必杀概率。 */
+    record Slot(BigDecimal trigger, BigDecimal superRate) {
+    }
 
-    static final BigDecimal ZERO = BigDecimal.ZERO;
-    static final BigDecimal ONE = BigDecimal.ONE;
-    static final BigDecimal HUNDRED = DokkanCalcConstants.HUNDRED;
-    static final BigDecimal HALF = DokkanCalcConstants.HALF;
-    static final BigDecimal ALL_TYPES_FACTOR = DokkanCalcConstants.ALL_TYPES_FACTOR;
-    static final BigDecimal CRIT_FACTOR = DokkanCalcConstants.CRIT_EFFECTIVE_FACTOR;
-    private static final BigDecimal POTENTIAL_STEP = DokkanCalcConstants.POTENTIAL_PROC_PER_LEVEL;
+    /** 防御侧只依赖必杀次数，不需要预先算出攻击面板。 */
+    record SuperCounts(int guaranteed, int max) {
+    }
 
-    private TurnMultiActionCalculator() {
+    /** 独立于首动的追击必杀参数。 */
+    record FollowUp(int ki, BigDecimal base, Bonus bonus) {
+    }
+
+    final CalcAttackModeEnum mode;
+    final List<Slot> slots;
+    final Bonus primary;
+    final FollowUp followUp;
+    final BigDecimal priorStack;
+    final BigDecimal expectedFactor;
+    final BigDecimal activeFactor;
+    final BigDecimal aaNormal;
+    final boolean includeActive;
+    final boolean hasPotential;
+    final int counters;
+    final CounterTierEnum tier;
+    private final BigDecimal critRate;
+    private final BigDecimal aaWithActive;
+
+    /**
+     * 在回合汇总开启后解析参数，纯反击无需解析首动与追击必杀档位。
+     * @param request 面板与追击请求
+     * @param mode 首动模式
+     * @param lr 是否使用 LR 追击默认倍率
+     * @param slots 与防御侧共享的追击槽位
+     */
+    TurnMultiActionCalculator(PanelCalcRequest request, CalcAttackModeEnum mode, boolean lr, List<Slot> slots) {
+        this.mode = mode;
+        this.slots = slots;
+        TurnMultiActionConfig config = request.getTurnConfig();
+        Boolean active = config.getIncludeActiveSkillInMaxTurn();
+        includeActive = active != null && active;
+        critRate = resolveTotalCritRate(config);
+        expectedFactor = resolveExpectedEffectiveFactor(config, critRate);
+        Boolean guaranteed = config.getActiveSkillGuaranteedCrit();
+        activeFactor = guaranteed != null && guaranteed ? DokkanCalcConstants.CRIT_EFFECTIVE_FACTOR : expectedFactor;
+
+        // 纯反击至少有一次反击，且不掷首动与被动追击的潜力骰子。
+        Integer count = config.getNormalCounterCount();
+        counters = Math.max(mode == CalcAttackModeEnum.COUNTER ? 1 : 0, count == null ? 0 : count);
+        tier = counterTier(config, request);
+        Integer level = config.getPotentialAaLevel();
+        hasPotential = level != null && level > 0;
+        BigDecimal single = potentialRate(level);
+        BigDecimal fail = failureProbability(single);
+        BigDecimal normal = ONE.subtract(fail);
+        aaNormal = clampRate(normal);
+        if (includeActive) {
+            BigDecimal miss = ONE.subtract(single);
+            fail = fail.multiply(miss);
+        }
+        BigDecimal withActive = ONE.subtract(fail);
+        aaWithActive = clampRate(withActive);
+
+        // 首动必杀的层数已包含本次增量，行动前先扣掉一层。
+        Integer layers = request.getSaStackCount();
+        int stackCount = layers == null ? 0 : layers;
+        int prior = Math.max(0, mode == CalcAttackModeEnum.SUPER ? stackCount - 1 : stackCount);
+        BigDecimal perLayer = request.getSaStackAtkPerTurnPct();
+        BigDecimal stack = nz(perLayer);
+        BigDecimal times = BigDecimal.valueOf(prior);
+        priorStack = stack.multiply(times);
+        BigDecimal temporary = request.getSaTempAtkPct();
+        BigDecimal temp = nz(temporary);
+        BigDecimal explicit = request.getSaStackPenaltyPct();
+        BigDecimal penalty = nz(explicit);
+        boolean positive = isPositive(stack);
+        if (explicit == null && stackCount > 0 && positive) {
+            penalty = stack;
+        }
+        primary = new Bonus(temp, stack, penalty);
+        if (mode == CalcAttackModeEnum.COUNTER) {
+            followUp = null;
+        } else {
+            followUp = resolveFollowUp(request, config, lr);
+        }
+    }
+
+    /** 分别运行三个独立场景，单次反击参考值使用保底场景。 */
+    TurnSummaryVO calculate(AttackPanelCalculator attack, DefenseBreakdownVO defense) {
+        Long regularDef = null;
+        Long peakDef = null;
+        if (defense != null) {
+            PanelSideResultVO regular = defense.getPostActionGuaranteed();
+            PanelSideResultVO peak = defense.getPostActionMax();
+            regularDef = regular.getFinalValue();
+            peakDef = peak.getFinalValue();
+        }
+        TurnScenarioCalculator guaranteed = new TurnScenarioCalculator(this, attack, Scenario.GUARANTEED);
+        TurnScenarioCalculator expected = new TurnScenarioCalculator(this, attack, Scenario.EXPECTED);
+        TurnScenarioCalculator maximum = new TurnScenarioCalculator(this, attack, Scenario.MAX);
+        TurnScenarioSummaryVO low = guaranteed.calculate(regularDef);
+        TurnScenarioSummaryVO average = expected.calculate(regularDef);
+        TurnScenarioSummaryVO high = maximum.calculate(peakDef);
+
+        TurnSummaryVO summary = new TurnSummaryVO();
+        BigDecimal crit = percent(critRate);
+        BigDecimal factor = displayMultiplier(expectedFactor);
+        BigDecimal normalChance = percent(aaNormal);
+        BigDecimal activeChance = percent(aaWithActive);
+        summary.setTotalCritRatePct(crit);
+        summary.setExpectedEffectiveMultiplier(factor);
+        summary.setAaTriggerChanceNormalPct(normalChance);
+        summary.setAaTriggerChanceWithActivePct(activeChance);
+        summary.setGuaranteedTurn(low);
+        summary.setExpectedTurn(average);
+        summary.setMaxTurn(high);
+        if (counters > 0) {
+            BigDecimal multiplier = tier.getMultiplier();
+            long displayed = guaranteed.counterDisplay();
+            long actual = guaranteed.counterEffective();
+            summary.setNormalCounterCount(counters);
+            summary.setSingleCounterDisplayAtk(displayed);
+            summary.setSingleCounterMultiplier(multiplier);
+            summary.setSingleCounterEffectiveAtk(actual);
+        }
+        return summary;
     }
 
     /**
-     * 单次动作基础评估回调，由 CardStatCalcService 提供以复用完整 10 步/固定数值/乘区引擎。
-     **/
-    @FunctionalInterface
-    public interface SingleActionEvaluator {
-        ActionEvalResult evaluate(CalcAttackModeEnum mode,
-                                  Integer kiOverride,
-                                  BigDecimal saBasePctOverride,
-                                  BigDecimal currentActionTempAtkPct,
-                                  BigDecimal priorTurnTempAtkPct,
-                                  BigDecimal priorStackTotalPct,
-                                  BigDecimal currentActionStackGainPct,
-                                  BigDecimal stackPenaltyPct,
-                                  boolean includeActiveBuff);
-    }
-
-    /**
-     * 回调返回的精简单动结果。
-     **/
-    public record ActionEvalResult(BigDecimal exactAtk, BigDecimal kiMultiplier, BigDecimal saOrActiveMultiplier) {
-    }
-
-    /**
-     * 计算角色总暴击率（小数 0~1）：1 - (1 - 被动) * (1 - 潜力) * (1 - 链接)。
-     **/
-    public static BigDecimal resolveTotalCritRate(TurnMultiActionConfig cfg) {
-        if (cfg == null) {
+     * 合并独立的被动、潜力与链接暴击来源。
+     * @param config 可选多动配置
+     * @return 介于零和一之间的总暴击概率
+     */
+    public static BigDecimal resolveTotalCritRate(TurnMultiActionConfig config) {
+        if (config == null) {
             return ZERO;
         }
-        BigDecimal passive = clampRate(nz(cfg.getPassiveCritChancePct()).divide(HUNDRED, 8, RoundingMode.HALF_UP));
-        int critLv = cfg.getPotentialCritLevel() == null ? 0 : Math.max(0, cfg.getPotentialCritLevel());
-        BigDecimal potential = clampRate(POTENTIAL_STEP.multiply(BigDecimal.valueOf(critLv)));
-        BigDecimal link = clampRate(nz(cfg.getLinkCritChancePct()).divide(HUNDRED, 8, RoundingMode.HALF_UP));
-        BigDecimal fail = ONE.subtract(passive).multiply(ONE.subtract(potential)).multiply(ONE.subtract(link));
-        return clampRate(ONE.subtract(fail));
+        BigDecimal passivePct = config.getPassiveCritChancePct();
+        BigDecimal passive = rate(passivePct);
+        Integer level = config.getPotentialCritLevel();
+        BigDecimal potential = potentialRate(level);
+        BigDecimal linkPct = config.getLinkCritChancePct();
+        BigDecimal link = rate(linkPct);
+        BigDecimal fail = ONE.subtract(passive);
+        BigDecimal potentialMiss = ONE.subtract(potential);
+        BigDecimal linkMiss = ONE.subtract(link);
+        fail = fail.multiply(potentialMiss);
+        fail = fail.multiply(linkMiss);
+        BigDecimal probability = ONE.subtract(fail);
+        BigDecimal bounded = clampRate(probability);
+        return bounded;
     }
 
     /**
-     * 计算非必暴动作的期望等效倍率：P(crit)*1.875 + (1-P(crit))*(全克 ? 1.5 : 1.0)。
-     **/
-    public static BigDecimal resolveExpectedEffectiveFactor(TurnMultiActionConfig cfg, BigDecimal totalCritRate) {
-        boolean allTypes = cfg != null && Boolean.TRUE.equals(cfg.getEffectiveAgainstAllTypes());
-        BigDecimal nonCritFactor = allTypes ? ALL_TYPES_FACTOR : ONE;
-        return totalCritRate.multiply(CRIT_FACTOR).add(ONE.subtract(totalCritRate).multiply(nonCritFactor));
+     * 按暴击与非暴击两种结果加权。
+     * @param config 包含全属性克制开关的可选配置
+     * @param totalCritRate 总暴击概率
+     * @return 期望等效倍率
+     */
+    public static BigDecimal resolveExpectedEffectiveFactor(TurnMultiActionConfig config, BigDecimal totalCritRate) {
+        Boolean allTypes = null;
+        if (config != null) {
+            allTypes = config.getEffectiveAgainstAllTypes();
+        }
+        BigDecimal regular = allTypes != null && allTypes ? DokkanCalcConstants.ALL_TYPES_FACTOR : ONE;
+        BigDecimal critical = totalCritRate.multiply(DokkanCalcConstants.CRIT_EFFECTIVE_FACTOR);
+        BigDecimal nonCrit = ONE.subtract(totalCritRate);
+        BigDecimal ordinary = nonCrit.multiply(regular);
+        BigDecimal expected = critical.add(ordinary);
+        return expected;
     }
 
     /**
-     * 判断请求是否需要生成回合多动汇总。
-     **/
-    public static boolean shouldComputeTurnSummary(PanelCalcRequest req, CalcAttackModeEnum attackMode) {
-        if (attackMode != CalcAttackModeEnum.SUPER && attackMode != CalcAttackModeEnum.NORMAL) {
+     * 普攻、必杀和反击允许显式开启或由非空动作配置隐式开启多动。
+     * @param request 面板请求
+     * @param mode 首动模式
+     * @return 是否生成回合汇总
+     */
+    public static boolean shouldComputeTurnSummary(PanelCalcRequest request, CalcAttackModeEnum mode) {
+        TurnMultiActionConfig config = request.getTurnConfig();
+        if (config == null || mode == CalcAttackModeEnum.ACTIVE || mode == CalcAttackModeEnum.GIANT) {
             return false;
         }
-        TurnMultiActionConfig cfg = req.getTurnConfig();
-        if (cfg == null) {
-            return false;
+        Boolean enabled = config.getEnabled();
+        Boolean active = config.getIncludeActiveSkillInMaxTurn();
+        Boolean allTypes = config.getEffectiveAgainstAllTypes();
+        var followUps = config.getPassiveFollowUps();
+        if (followUps != null) {
+            boolean empty = followUps.isEmpty();
+            if (!empty) {
+                return true;
+            }
         }
-        if (Boolean.TRUE.equals(cfg.getEnabled())) {
-            return true;
-        }
-        return Boolean.TRUE.equals(cfg.getIncludeActiveSkillInMaxTurn())
-                || (cfg.getPassiveFollowUps() != null && !cfg.getPassiveFollowUps().isEmpty())
-                || (cfg.getPotentialAaLevel() != null && cfg.getPotentialAaLevel() > 0)
-                || Boolean.TRUE.equals(cfg.getEffectiveAgainstAllTypes())
-                || isPositive(cfg.getPassiveCritChancePct())
-                || (cfg.getPotentialCritLevel() != null && cfg.getPotentialCritLevel() > 0)
-                || isPositive(cfg.getLinkCritChancePct());
+        Integer count = config.getNormalCounterCount();
+        Integer aa = config.getPotentialAaLevel();
+        Integer crit = config.getPotentialCritLevel();
+        BigDecimal passive = config.getPassiveCritChancePct();
+        BigDecimal link = config.getLinkCritChancePct();
+        boolean hasPassive = isPositive(passive);
+        boolean hasLink = isPositive(link);
+        return (enabled != null && enabled) || (active != null && active) || (allTypes != null && allTypes)
+                || (count != null && count > 0) || (aa != null && aa > 0) || (crit != null && crit > 0) || hasPassive || hasLink;
     }
 
-    /**
-     * 计算多动防御所需的保底必杀数与极限必杀数（供防御精细拆分复用）。
-     **/
-    public static int[] resolveSuperCounts(PanelCalcRequest req, CalcAttackModeEnum attackMode) {
-        boolean primaryIsSuper = attackMode == CalcAttackModeEnum.SUPER;
-        TurnMultiActionConfig cfg = req.getTurnConfig();
-        if (cfg == null) {
-            int single = primaryIsSuper ? 1 : 0;
-            return new int[]{single, single};
-        }
-        int guaranteed = primaryIsSuper ? 1 : 0;
-        int maxSupers = primaryIsSuper ? 1 : 0;
-        for (FollowUpSlot slot : expandSlots(cfg.getPassiveFollowUps())) {
-            if (slot.triggerRate.compareTo(ONE) >= 0 && slot.superRate.compareTo(ONE) >= 0) {
+    /** 防御保底只含必定触发的必杀，极限包含任意可能触发的必杀和潜力追击。 */
+    static SuperCounts superCounts(CalcAttackModeEnum mode, List<Slot> slots, TurnMultiActionConfig config) {
+        int guaranteed = mode == CalcAttackModeEnum.SUPER ? 1 : 0;
+        int max = guaranteed;
+        for (Slot slot : slots) {
+            BigDecimal trigger = slot.trigger;
+            BigDecimal superRate = slot.superRate;
+            int guaranteedTrigger = trigger.compareTo(ONE);
+            int guaranteedSuper = superRate.compareTo(ONE);
+            if (guaranteedTrigger >= 0 && guaranteedSuper >= 0) {
                 guaranteed++;
             }
-            if (slot.triggerRate.compareTo(ZERO) > 0 && slot.superRate.compareTo(ZERO) > 0) {
-                maxSupers++;
+            boolean possible = isPositive(slot.trigger);
+            boolean canSuper = isPositive(slot.superRate);
+            if (possible && canSuper) {
+                max++;
             }
         }
-        int aaLv = cfg.getPotentialAaLevel() == null ? 0 : Math.max(0, cfg.getPotentialAaLevel());
-        if (aaLv > 0) {
-            maxSupers++;
-        }
-        return new int[]{guaranteed, maxSupers};
-    }
-
-    /**
-     * 计算完整回合汇总（保底一回合、通常期望一回合、极限一回合）。
-     **/
-    public static TurnSummaryVO calculateTurnSummary(PanelCalcRequest req,
-                                                     CalcAttackModeEnum primaryMode,
-                                                     ResolvedCardStatsVO resolvedCard,
-                                                     Long postActionGuaranteedDef,
-                                                     Long postActionMaxDef,
-                                                     SingleActionEvaluator evaluator) {
-        TurnMultiActionConfig cfg = req.getTurnConfig();
-        List<FollowUpSlot> slots = expandSlots(cfg.getPassiveFollowUps());
-        BigDecimal totalCritRate = resolveTotalCritRate(cfg);
-        BigDecimal expectedFactor = resolveExpectedEffectiveFactor(cfg, totalCritRate);
-        BigDecimal activeExpectedFactor = Boolean.TRUE.equals(cfg.getActiveSkillGuaranteedCrit())
-                ? CRIT_FACTOR : expectedFactor;
-
-        int aaLv = cfg.getPotentialAaLevel() == null ? 0 : Math.max(0, cfg.getPotentialAaLevel());
-        BigDecimal aaSingleRate = clampRate(POTENTIAL_STEP.multiply(BigDecimal.valueOf(aaLv)));
-
-        // 精准潜力追击触发概率：首动失败率 * Π(1 - p_i * aaRate)
-        BigDecimal aaFailNormal = ONE.subtract(aaSingleRate);
-        for (FollowUpSlot slot : slots) {
-            aaFailNormal = aaFailNormal.multiply(ONE.subtract(slot.triggerRate.multiply(aaSingleRate)));
-        }
-        BigDecimal aaProbNormal = aaLv == 0 ? ZERO : clampRate(ONE.subtract(aaFailNormal));
-
-        boolean includeActiveInMax = Boolean.TRUE.equals(cfg.getIncludeActiveSkillInMaxTurn());
-        BigDecimal aaFailWithActive = includeActiveInMax ? aaFailNormal.multiply(ONE.subtract(aaSingleRate)) : aaFailNormal;
-        BigDecimal aaProbWithActive = aaLv == 0 ? ZERO : clampRate(ONE.subtract(aaFailWithActive));
-
-        // 准备首动与追击必杀基础参数
-        boolean primaryIsSuper = primaryMode == CalcAttackModeEnum.SUPER;
-        BigDecimal primarySaBasePct = primaryIsSuper ? resolvePrimarySaBasePct(req) : null;
-        BigDecimal followUpSaBasePct = resolveFollowUpSaBasePct(req, cfg, primarySaBasePct);
-        int followUpKi = resolveFollowUpKi(cfg, Boolean.TRUE.equals(resolvedCard.getIsLr()));
-
-        BigDecimal primaryTempPct = nz(req.getSaTempAtkPct());
-        BigDecimal followTempPct = cfg.getFollowUpSaTempAtkPct() != null ? cfg.getFollowUpSaTempAtkPct() : primaryTempPct;
-        BigDecimal primaryStackPerTurn = nz(req.getSaStackAtkPerTurnPct());
-        BigDecimal followStackPerTurn = cfg.getFollowUpSaStackAtkPct() != null ? cfg.getFollowUpSaStackAtkPct() : primaryStackPerTurn;
-
-        int initialSaStackCount = req.getSaStackCount() == null ? 0 : Math.max(0, req.getSaStackCount());
-        // 若首动是必杀，saStackCount 表示含首动在内的总层数，因此回合开始前已叠层数为 max(0, saStackCount - 1)
-        int priorStackCount = primaryIsSuper ? Math.max(0, initialSaStackCount - 1) : initialSaStackCount;
-        BigDecimal initialPriorStackPct = primaryStackPerTurn.multiply(BigDecimal.valueOf(priorStackCount));
-
-        BigDecimal primaryStackPenalty = resolvePenalty(req, primaryStackPerTurn, primaryIsSuper && initialSaStackCount > 0);
-        BigDecimal followStackPenalty = isPositive(followStackPerTurn)
-                ? (req.getSaStackPenaltyPct() != null ? req.getSaStackPenaltyPct() : followStackPerTurn)
-                : ZERO;
-
-        // 常规回合（非主动技回合）：若开启 includeActiveSkillInMaxTurn，常规回合不含该攻击型主动技自带的群体 buff
-        boolean regularIncludesActiveBuff = !includeActiveInMax;
-
-        // 1. 保底一回合（仅 100% 必中动作，不含主动技与潜力追击）
-        TurnScenarioSummaryVO guaranteedTurn = buildGuaranteedTurn(
-                primaryIsSuper, primarySaBasePct, followUpSaBasePct, followUpKi,
-                primaryTempPct, followTempPct, primaryStackPerTurn, followStackPerTurn,
-                initialPriorStackPct, primaryStackPenalty, followStackPenalty,
-                regularIncludesActiveBuff, slots, expectedFactor, postActionGuaranteedDef, evaluator);
-
-        // 2. 通常期望一回合（不含主动技，按被动追击概率与潜力追击概率加权）
-        TurnScenarioSummaryVO expectedTurn = buildExpectedTurn(
-                primaryIsSuper, primarySaBasePct, followUpSaBasePct, followUpKi,
-                primaryTempPct, followTempPct, primaryStackPerTurn, followStackPerTurn,
-                initialPriorStackPct, primaryStackPenalty, followStackPenalty,
-                regularIncludesActiveBuff, slots, aaProbNormal, expectedFactor, postActionGuaranteedDef, evaluator);
-
-        // 3. 极限一回合（攻击型主动技 + 首动 + 全部被动追击必杀 + 潜力追击必杀）
-        TurnScenarioSummaryVO maxTurn = buildMaxTurn(
-                includeActiveInMax, primaryIsSuper, primarySaBasePct, followUpSaBasePct, followUpKi,
-                primaryTempPct, followTempPct, primaryStackPerTurn, followStackPerTurn,
-                initialPriorStackPct, primaryStackPenalty, followStackPenalty,
-                slots, aaLv > 0, expectedFactor, activeExpectedFactor, postActionMaxDef, evaluator);
-
-        return TurnSummaryVO.builder()
-                .totalCritRatePct(totalCritRate.multiply(HUNDRED).setScale(2, RoundingMode.HALF_UP))
-                .expectedEffectiveMultiplier(expectedFactor.setScale(4, RoundingMode.HALF_UP).stripTrailingZeros())
-                .aaTriggerChanceNormalPct(aaProbNormal.multiply(HUNDRED).setScale(2, RoundingMode.HALF_UP))
-                .aaTriggerChanceWithActivePct(aaProbWithActive.multiply(HUNDRED).setScale(2, RoundingMode.HALF_UP))
-                .guaranteedTurn(guaranteedTurn)
-                .expectedTurn(expectedTurn)
-                .maxTurn(maxTurn)
-                .build();
-    }
-
-    private static TurnScenarioSummaryVO buildGuaranteedTurn(boolean primaryIsSuper,
-                                                             BigDecimal primarySaBasePct,
-                                                             BigDecimal followUpSaBasePct,
-                                                             int followUpKi,
-                                                             BigDecimal primaryTempPct,
-                                                             BigDecimal followTempPct,
-                                                             BigDecimal primaryStackPerTurn,
-                                                             BigDecimal followStackPerTurn,
-                                                             BigDecimal initialPriorStackPct,
-                                                             BigDecimal primaryStackPenalty,
-                                                             BigDecimal followStackPenalty,
-                                                             boolean includeActiveBuff,
-                                                             List<FollowUpSlot> slots,
-                                                             BigDecimal expectedFactor,
-                                                             Long postDef,
-                                                             SingleActionEvaluator evaluator) {
-        List<TurnActionItemVO> actions = new ArrayList<>();
-        BigDecimal priorTemp = ZERO;
-        BigDecimal priorStack = initialPriorStackPct;
-        int superCount = 0;
-        int order = 1;
-
-        // 首动
-        ActionEvalResult first = evaluatePrimary(primaryIsSuper, primarySaBasePct, primaryTempPct,
-                priorStack, primaryStackPerTurn, primaryStackPenalty, includeActiveBuff, evaluator);
-        actions.add(toActionItem(order++, primaryIsSuper ? "PRIMARY_SUPER" : "PRIMARY_NORMAL",
-                primaryIsSuper ? "第 1 动 · 首动必杀" : "第 1 动 · 首动普攻",
-                HUNDRED, first, expectedFactor, ONE,
-                primaryIsSuper ? "100% 常规首动" : "首动普通攻击"));
-        if (primaryIsSuper) {
-            superCount++;
-            priorTemp = priorTemp.add(primaryTempPct);
-            priorStack = priorStack.add(primaryStackPerTurn);
-        }
-
-        // 仅统计 trigger = 100% 的保底被动追击
-        for (FollowUpSlot slot : slots) {
-            if (slot.triggerRate.compareTo(ONE) < 0) {
-                continue;
-            }
-            boolean guaranteedSuper = slot.superRate.compareTo(ONE) >= 0;
-            if (guaranteedSuper) {
-                ActionEvalResult res = evaluator.evaluate(CalcAttackModeEnum.SUPER, followUpKi, followUpSaBasePct,
-                        followTempPct, priorTemp, priorStack, followStackPerTurn, followStackPenalty, includeActiveBuff);
-                actions.add(toActionItem(order++, "PASSIVE_SUPER",
-                        String.format("第 %d 动 · 必中被动追击必杀(%d气)", order - 1, followUpKi),
-                        HUNDRED, res, expectedFactor, ONE,
-                        buildCarryNote(priorTemp, priorStack, followUpKi, true)));
-                superCount++;
-                priorTemp = priorTemp.add(followTempPct);
-                priorStack = priorStack.add(followStackPerTurn);
-            } else {
-                ActionEvalResult res = evaluator.evaluate(CalcAttackModeEnum.NORMAL, null, null,
-                        ZERO, priorTemp, priorStack, ZERO, ZERO, includeActiveBuff);
-                actions.add(toActionItem(order++, "PASSIVE_NORMAL",
-                        String.format("第 %d 动 · 必中被动追击普攻(保底)", order - 1),
-                        HUNDRED, res, expectedFactor, ONE,
-                        buildCarryNote(priorTemp, priorStack, null, false)));
+        if (config != null) {
+            Integer level = config.getPotentialAaLevel();
+            if (level != null && level > 0) {
+                max++;
             }
         }
-
-        return summarize("保底一回合（非极限）",
-                "不含主动技、概率追击与潜力追击，仅统计 100% 必中动作",
-                actions, BigDecimal.valueOf(superCount), postDef);
+        SuperCounts counts = new SuperCounts(guaranteed, max);
+        return counts;
     }
 
-    private static TurnScenarioSummaryVO buildExpectedTurn(boolean primaryIsSuper,
-                                                           BigDecimal primarySaBasePct,
-                                                           BigDecimal followUpSaBasePct,
-                                                           int followUpKi,
-                                                           BigDecimal primaryTempPct,
-                                                           BigDecimal followTempPct,
-                                                           BigDecimal primaryStackPerTurn,
-                                                           BigDecimal followStackPerTurn,
-                                                           BigDecimal initialPriorStackPct,
-                                                           BigDecimal primaryStackPenalty,
-                                                           BigDecimal followStackPenalty,
-                                                           boolean includeActiveBuff,
-                                                           List<FollowUpSlot> slots,
-                                                           BigDecimal aaProbNormal,
-                                                           BigDecimal expectedFactor,
-                                                           Long postDef,
-                                                           SingleActionEvaluator evaluator) {
-        List<TurnActionItemVO> actions = new ArrayList<>();
-        BigDecimal expTemp = ZERO;
-        BigDecimal expStack = initialPriorStackPct;
-        BigDecimal expSuperCount = ZERO;
-        int order = 1;
-
-        // 首动（100%）
-        ActionEvalResult first = evaluatePrimary(primaryIsSuper, primarySaBasePct, primaryTempPct,
-                expStack, primaryStackPerTurn, primaryStackPenalty, includeActiveBuff, evaluator);
-        actions.add(toActionItem(order++, primaryIsSuper ? "PRIMARY_SUPER" : "PRIMARY_NORMAL",
-                primaryIsSuper ? "第 1 动 · 首动必杀" : "第 1 动 · 首动普攻",
-                HUNDRED, first, expectedFactor, ONE, "100% 常规首动"));
-        if (primaryIsSuper) {
-            expSuperCount = expSuperCount.add(ONE);
-            expTemp = expTemp.add(primaryTempPct);
-            expStack = expStack.add(primaryStackPerTurn);
+    /** 单条被动有次数上限，重复槽位共用不可变的概率值。 */
+    static List<Slot> expandSlots(TurnMultiActionConfig config) {
+        List<Slot> slots = new ArrayList<>();
+        if (config == null) {
+            return slots;
         }
-
-        // 被动追击期望贡献
-        int passiveIdx = 1;
-        for (FollowUpSlot slot : slots) {
-            if (slot.triggerRate.compareTo(ZERO) <= 0) {
-                continue;
-            }
-            BigDecimal pSuper = slot.triggerRate.multiply(slot.superRate);
-            BigDecimal pNormal = slot.triggerRate.multiply(ONE.subtract(slot.superRate));
-            if (pSuper.compareTo(ZERO) > 0) {
-                ActionEvalResult res = evaluator.evaluate(CalcAttackModeEnum.SUPER, followUpKi, followUpSaBasePct,
-                        followTempPct, expTemp, expStack, followStackPerTurn, followStackPenalty, includeActiveBuff);
-                actions.add(toActionItem(order++, "PASSIVE_SUPER",
-                        String.format("被动追击#%d · 必杀(%d气)", passiveIdx, followUpKi),
-                        pSuper.multiply(HUNDRED), res, expectedFactor, pSuper,
-                        buildCarryNote(expTemp, expStack, followUpKi, true)));
-            }
-            if (pNormal.compareTo(ZERO) > 0) {
-                ActionEvalResult res = evaluator.evaluate(CalcAttackModeEnum.NORMAL, null, null,
-                        ZERO, expTemp, expStack, ZERO, ZERO, includeActiveBuff);
-                actions.add(toActionItem(order++, "PASSIVE_NORMAL",
-                        String.format("被动追击#%d · 普攻", passiveIdx),
-                        pNormal.multiply(HUNDRED), res, expectedFactor, pNormal,
-                        buildCarryNote(expTemp, expStack, null, false)));
-            }
-            expSuperCount = expSuperCount.add(pSuper);
-            expTemp = expTemp.add(pSuper.multiply(followTempPct));
-            expStack = expStack.add(pSuper.multiply(followStackPerTurn));
-            passiveIdx++;
-        }
-
-        // 潜力追击期望贡献（50% 追击必杀 + 50% 追击普攻）
-        if (aaProbNormal.compareTo(ZERO) > 0) {
-            BigDecimal pAaSuper = aaProbNormal.multiply(HALF);
-            BigDecimal pAaNormal = aaProbNormal.multiply(HALF);
-            ActionEvalResult aaSuper = evaluator.evaluate(CalcAttackModeEnum.SUPER, followUpKi, followUpSaBasePct,
-                    followTempPct, expTemp, expStack, followStackPerTurn, followStackPenalty, includeActiveBuff);
-            actions.add(toActionItem(order++, "POTENTIAL_SUPER",
-                    String.format("潜力追击 · 必杀(%d气)", followUpKi),
-                    pAaSuper.multiply(HUNDRED), aaSuper, expectedFactor, pAaSuper,
-                    String.format("潜力追击总触发率 %s%% 的 50%%", aaProbNormal.multiply(HUNDRED).setScale(1, RoundingMode.HALF_UP))));
-
-            ActionEvalResult aaNormal = evaluator.evaluate(CalcAttackModeEnum.NORMAL, null, null,
-                    ZERO, expTemp, expStack, ZERO, ZERO, includeActiveBuff);
-            actions.add(toActionItem(order++, "POTENTIAL_NORMAL",
-                    "潜力追击 · 普攻(维持当前气力)",
-                    pAaNormal.multiply(HUNDRED), aaNormal, expectedFactor, pAaNormal,
-                    String.format("潜力追击总触发率 %s%% 的 50%%", aaProbNormal.multiply(HUNDRED).setScale(1, RoundingMode.HALF_UP))));
-            expSuperCount = expSuperCount.add(pAaSuper);
-        }
-
-        return summarize("通常期望一回合（非极限 · APT）",
-                "不含主动技，按被动追击概率、潜力追击概率与暴击率加权期望",
-                actions, expSuperCount.setScale(2, RoundingMode.HALF_UP), postDef);
-    }
-
-    private static TurnScenarioSummaryVO buildMaxTurn(boolean includeActiveInMax,
-                                                      boolean primaryIsSuper,
-                                                      BigDecimal primarySaBasePct,
-                                                      BigDecimal followUpSaBasePct,
-                                                      int followUpKi,
-                                                      BigDecimal primaryTempPct,
-                                                      BigDecimal followTempPct,
-                                                      BigDecimal primaryStackPerTurn,
-                                                      BigDecimal followStackPerTurn,
-                                                      BigDecimal initialPriorStackPct,
-                                                      BigDecimal primaryStackPenalty,
-                                                      BigDecimal followStackPenalty,
-                                                      List<FollowUpSlot> slots,
-                                                      boolean hasPotentialAa,
-                                                      BigDecimal expectedFactor,
-                                                      BigDecimal activeExpectedFactor,
-                                                      Long postMaxDef,
-                                                      SingleActionEvaluator evaluator) {
-        List<TurnActionItemVO> actions = new ArrayList<>();
-        BigDecimal priorTemp = ZERO;
-        BigDecimal priorStack = initialPriorStackPct;
-        int superCount = 0;
-
-        // 0. 攻击型主动技（行动前释放，吃行动前已有叠攻；若带群体/自身主动 Buff，后续全部多动同步享受）
-        if (includeActiveInMax) {
-            ActionEvalResult activeRes = evaluator.evaluate(CalcAttackModeEnum.ACTIVE, null, null,
-                    ZERO, ZERO, initialPriorStackPct, ZERO, ZERO, true);
-            actions.add(toActionItem(0, "ACTIVE", "行动前 · 攻击型主动技",
-                    HUNDRED, activeRes, activeExpectedFactor, ONE,
-                    "最高气力系数；吃回合前已有叠攻，释放后主动Buff作用于后续多动"));
-        }
-
-        int order = 1;
-        // 1. 首动
-        ActionEvalResult first = evaluatePrimary(primaryIsSuper, primarySaBasePct, primaryTempPct,
-                priorStack, primaryStackPerTurn, primaryStackPenalty, true, evaluator);
-        actions.add(toActionItem(order++, primaryIsSuper ? "PRIMARY_SUPER" : "PRIMARY_NORMAL",
-                primaryIsSuper ? "第 1 动 · 首动必杀" : "第 1 动 · 首动普攻",
-                HUNDRED, first, expectedFactor, ONE,
-                includeActiveInMax ? "享受主动技Buff（如有）" : "首动攻击"));
-        if (primaryIsSuper) {
-            superCount++;
-            priorTemp = priorTemp.add(primaryTempPct);
-            priorStack = priorStack.add(primaryStackPerTurn);
-        }
-
-        // 2. 全部被动追击均触发（只要必杀概率 > 0 即按必杀上限结算）
-        for (FollowUpSlot slot : slots) {
-            if (slot.triggerRate.compareTo(ZERO) <= 0) {
-                continue;
-            }
-            if (slot.superRate.compareTo(ZERO) > 0) {
-                ActionEvalResult res = evaluator.evaluate(CalcAttackModeEnum.SUPER, followUpKi, followUpSaBasePct,
-                        followTempPct, priorTemp, priorStack, followStackPerTurn, followStackPenalty, true);
-                actions.add(toActionItem(order++, "PASSIVE_SUPER",
-                        String.format("第 %d 动 · 被动追击必杀(%d气)", order - 1, followUpKi),
-                        HUNDRED, res, expectedFactor, ONE,
-                        buildCarryNote(priorTemp, priorStack, followUpKi, true)));
-                superCount++;
-                priorTemp = priorTemp.add(followTempPct);
-                priorStack = priorStack.add(followStackPerTurn);
-            } else {
-                ActionEvalResult res = evaluator.evaluate(CalcAttackModeEnum.NORMAL, null, null,
-                        ZERO, priorTemp, priorStack, ZERO, ZERO, true);
-                actions.add(toActionItem(order++, "PASSIVE_NORMAL",
-                        String.format("第 %d 动 · 被动追击普攻", order - 1),
-                        HUNDRED, res, expectedFactor, ONE,
-                        buildCarryNote(priorTemp, priorStack, null, false)));
-            }
-        }
-
-        // 3. 潜力追击必杀（极限上限）
-        if (hasPotentialAa) {
-            ActionEvalResult aaRes = evaluator.evaluate(CalcAttackModeEnum.SUPER, followUpKi, followUpSaBasePct,
-                    followTempPct, priorTemp, priorStack, followStackPerTurn, followStackPenalty, true);
-            actions.add(toActionItem(order++, "POTENTIAL_SUPER",
-                    String.format("第 %d 动 · 潜力追击必杀(%d气)", order - 1, followUpKi),
-                    HUNDRED, aaRes, expectedFactor, ONE,
-                    buildCarryNote(priorTemp, priorStack, followUpKi, true)));
-            superCount++;
-        }
-
-        return summarize("极限一回合（峰值上限）",
-                includeActiveInMax
-                        ? "攻击型主动技 + 首动 + 全部被动追击必杀 + 潜力追击必杀"
-                        : "首动 + 全部被动追击必杀 + 潜力追击必杀（未开启主动技）",
-                actions, BigDecimal.valueOf(superCount), postMaxDef);
-    }
-
-    private static ActionEvalResult evaluatePrimary(boolean primaryIsSuper,
-                                                    BigDecimal primarySaBasePct,
-                                                    BigDecimal primaryTempPct,
-                                                    BigDecimal priorStack,
-                                                    BigDecimal primaryStackPerTurn,
-                                                    BigDecimal primaryStackPenalty,
-                                                    boolean includeActiveBuff,
-                                                    SingleActionEvaluator evaluator) {
-        if (primaryIsSuper) {
-            return evaluator.evaluate(CalcAttackModeEnum.SUPER, null, primarySaBasePct,
-                    primaryTempPct, ZERO, priorStack, primaryStackPerTurn, primaryStackPenalty, includeActiveBuff);
-        }
-        return evaluator.evaluate(CalcAttackModeEnum.NORMAL, null, null,
-                primaryTempPct, ZERO, priorStack, ZERO, ZERO, includeActiveBuff);
-    }
-
-    private static TurnActionItemVO toActionItem(int order,
-                                                 String actionType,
-                                                 String label,
-                                                 BigDecimal probPct,
-                                                 ActionEvalResult eval,
-                                                 BigDecimal expectedFactor,
-                                                 BigDecimal weight,
-                                                 String note) {
-        BigDecimal raw = eval.exactAtk();
-        BigDecimal allTypes = raw.multiply(ALL_TYPES_FACTOR);
-        BigDecimal crit = raw.multiply(CRIT_FACTOR);
-        BigDecimal expectedEff = raw.multiply(expectedFactor);
-        return TurnActionItemVO.builder()
-                .order(order)
-                .actionType(actionType)
-                .label(label)
-                .probabilityPct(probPct.setScale(2, RoundingMode.HALF_UP))
-                .kiMultiplier(eval.kiMultiplier().setScale(4, RoundingMode.HALF_UP).stripTrailingZeros())
-                .saOrActiveMultiplier(eval.saOrActiveMultiplier().setScale(4, RoundingMode.HALF_UP).stripTrailingZeros())
-                .rawValue(floorLong(raw))
-                .effectiveAllTypesValue(floorLong(allTypes))
-                .criticalValue(floorLong(crit))
-                .expectedEffectiveValue(floorLong(expectedEff))
-                .weightedRawContribution(floorLong(raw.multiply(weight)))
-                .weightedEffectiveAllTypesContribution(floorLong(allTypes.multiply(weight)))
-                .weightedCriticalContribution(floorLong(crit.multiply(weight)))
-                .weightedExpectedEffectiveContribution(floorLong(expectedEff.multiply(weight)))
-                .note(note)
-                .build();
-    }
-
-    private static TurnScenarioSummaryVO summarize(String name,
-                                                   String description,
-                                                   List<TurnActionItemVO> actions,
-                                                   BigDecimal superCount,
-                                                   Long postDef) {
-        long rawSum = 0L;
-        long allTypesSum = 0L;
-        long critSum = 0L;
-        long expectedSum = 0L;
-        for (TurnActionItemVO item : actions) {
-            rawSum += item.getWeightedRawContribution();
-            allTypesSum += item.getWeightedEffectiveAllTypesContribution();
-            critSum += item.getWeightedCriticalContribution();
-            expectedSum += item.getWeightedExpectedEffectiveContribution();
-        }
-        return TurnScenarioSummaryVO.builder()
-                .scenarioName(name)
-                .description(description)
-                .totalRawAtk(rawSum)
-                .totalEffectiveAllTypesAtk(allTypesSum)
-                .totalCriticalAtk(critSum)
-                .totalExpectedEffectiveAtk(expectedSum)
-                .superAttackCount(superCount)
-                .postActionDefense(postDef)
-                .actions(actions)
-                .build();
-    }
-
-    private static BigDecimal resolvePrimarySaBasePct(PanelCalcRequest req) {
-        if (req.getSaBaseMultiplierPct() != null) {
-            return req.getSaBaseMultiplierPct();
-        }
-        if (StringUtils.isNotBlank(req.getSaDamageTier()) && req.getSaLevel() != null) {
-            return DokkanMultiplierTable.getSuperAttackBaseMultiplierPct(
-                    SuperAttackTierEnum.parse(req.getSaDamageTier()), req.getSaLevel());
-        }
-        throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR,
-                "计算必杀面板时必须提供 saBaseMultiplierPct 或 (saDamageTier + saLevel)");
-    }
-
-    private static BigDecimal resolveFollowUpSaBasePct(PanelCalcRequest req,
-                                                       TurnMultiActionConfig cfg,
-                                                       BigDecimal primarySaBasePct) {
-        if (cfg.getFollowUpSaBaseMultiplierPct() != null) {
-            return cfg.getFollowUpSaBaseMultiplierPct();
-        }
-        if (StringUtils.isNotBlank(cfg.getFollowUpSaDamageTier())) {
-            int lv = cfg.getFollowUpSaLevel() != null ? cfg.getFollowUpSaLevel()
-                    : (req.getSaLevel() != null ? req.getSaLevel() : 20);
-            return DokkanMultiplierTable.getSuperAttackBaseMultiplierPct(
-                    SuperAttackTierEnum.parse(cfg.getFollowUpSaDamageTier()), lv);
-        }
-        return primarySaBasePct != null ? primarySaBasePct : DokkanCalcConstants.DEFAULT_FALLBACK_SA_BASE_PCT;
-    }
-
-    private static int resolveFollowUpKi(TurnMultiActionConfig cfg, boolean isLr) {
-        if (cfg.getFollowUpSaKi() != null) {
-            return cfg.getFollowUpSaKi();
-        }
-        return DokkanCalcConstants.UR_MAX_KI;
-    }
-
-    private static BigDecimal resolvePenalty(PanelCalcRequest req, BigDecimal stackPerTurn, boolean hasStacks) {
-        if (hasStacks && isPositive(stackPerTurn)) {
-            return req.getSaStackPenaltyPct() != null ? req.getSaStackPenaltyPct() : stackPerTurn;
-        }
-        return nz(req.getSaStackPenaltyPct());
-    }
-
-    private static String buildCarryNote(BigDecimal priorTemp, BigDecimal priorStack, Integer kiUsed, boolean isSuper) {
-        StringBuilder sb = new StringBuilder();
-        if (isSuper && kiUsed != null) {
-            sb.append("追击必杀降至 ").append(kiUsed).append(" 气");
-        } else {
-            sb.append("追击普攻维持当前气力");
-        }
-        if (isPositive(priorTemp) || isPositive(priorStack)) {
-            sb.append("，承接前序累计 ");
-            if (isPositive(priorTemp)) {
-                sb.append("临时+").append(priorTemp.stripTrailingZeros().toPlainString()).append("% ");
-            }
-            if (isPositive(priorStack)) {
-                sb.append("叠攻+").append(priorStack.stripTrailingZeros().toPlainString()).append("%");
-            }
-        }
-        return sb.toString().trim();
-    }
-
-    private static List<FollowUpSlot> expandSlots(List<PassiveFollowUpParam> params) {
-        List<FollowUpSlot> slots = new ArrayList<>();
+        List<PassiveFollowUpParam> params = config.getPassiveFollowUps();
         if (params == null) {
             return slots;
         }
@@ -606,38 +274,139 @@ public final class TurnMultiActionCalculator {
             if (param == null) {
                 continue;
             }
-            int count = param.getCount() == null ? 1 : Math.max(0, Math.min(DokkanCalcConstants.MAX_FOLLOW_UP_REPEAT, param.getCount()));
-            BigDecimal triggerRate = clampRate(nz(param.getTriggerChancePct()).divide(HUNDRED, 8, RoundingMode.HALF_UP));
-            BigDecimal superRate = clampRate(nz(param.getSuperChancePct()).divide(HUNDRED, 8, RoundingMode.HALF_UP));
+            Integer repeat = param.getCount();
+            int count = Math.min(DokkanCalcConstants.MAX_FOLLOW_UP_REPEAT, repeat == null ? 1 : repeat);
+            BigDecimal triggerPct = param.getTriggerChancePct();
+            BigDecimal superPct = param.getSuperChancePct();
+            BigDecimal trigger = rate(triggerPct);
+            BigDecimal superRate = rate(superPct);
+            Slot slot = new Slot(trigger, superRate);
             for (int i = 0; i < count; i++) {
-                slots.add(new FollowUpSlot(triggerRate, superRate));
+                slots.add(slot);
             }
         }
         return slots;
     }
 
-    private record FollowUpSlot(BigDecimal triggerRate, BigDecimal superRate) {
-    }
-
-    private static BigDecimal clampRate(BigDecimal rate) {
-        if (rate.compareTo(ZERO) < 0) {
-            return ZERO;
+    /** 每次实际攻击独立判定潜力追击，先累乘全部失败的概率。 */
+    private BigDecimal failureProbability(BigDecimal single) {
+        BigDecimal miss = ONE.subtract(single);
+        BigDecimal failure = ONE;
+        if (mode != CalcAttackModeEnum.COUNTER) {
+            failure = miss;
+            for (Slot slot : slots) {
+                BigDecimal chance = single.multiply(slot.trigger);
+                BigDecimal slotMiss = ONE.subtract(chance);
+                failure = failure.multiply(slotMiss);
+            }
         }
-        if (rate.compareTo(ONE) > 0) {
-            return ONE;
+        if (counters > 0 && hasPotential) {
+            BigDecimal counterMiss = miss.pow(counters);
+            failure = failure.multiply(counterMiss);
         }
-        return rate;
+        return failure;
     }
 
-    private static BigDecimal nz(BigDecimal v) {
-        return v == null ? ZERO : v;
+    /** 缺省的追击加成沿用首动，只有正叠攻才扣追击惩罚。 */
+    private FollowUp resolveFollowUp(PanelCalcRequest request, TurnMultiActionConfig config, boolean lr) {
+        Integer ki = config.getFollowUpSaKi();
+        BigDecimal base = followUpBase(request, config, lr);
+        BigDecimal temp = config.getFollowUpSaTempAtkPct();
+        BigDecimal stack = config.getFollowUpSaStackAtkPct();
+        if (temp == null) {
+            temp = primary.temp();
+        }
+        if (stack == null) {
+            stack = primary.stack();
+        }
+        boolean positive = isPositive(stack);
+        BigDecimal penalty = ZERO;
+        if (positive) {
+            penalty = request.getSaStackPenaltyPct();
+            if (penalty == null) {
+                penalty = stack;
+            }
+        }
+        Bonus bonus = new Bonus(temp, stack, penalty);
+        FollowUp follow = new FollowUp(ki == null ? DokkanCalcConstants.UR_MAX_KI : ki, base, bonus);
+        return follow;
     }
 
-    private static boolean isPositive(BigDecimal v) {
-        return v != null && v.compareTo(ZERO) > 0;
+    /** 追击倍率优先取显式值和档位，LR 再根据等级或主必杀倍率推断。 */
+    private BigDecimal followUpBase(PanelCalcRequest request, TurnMultiActionConfig config, boolean lr) {
+        BigDecimal direct = config.getFollowUpSaBaseMultiplierPct();
+        if (direct != null) {
+            return direct;
+        }
+        String code = config.getFollowUpSaDamageTier();
+        boolean hasTier = StringUtils.isNotBlank(code);
+        Integer level = request.getSaLevel();
+        if (hasTier) {
+            Integer specified = config.getFollowUpSaLevel();
+            int fallback = level == null ? DokkanCalcConstants.LR_BASE_SA_LEVEL : level;
+            SuperAttackTierEnum damageTier = SuperAttackTierEnum.parse(code);
+            BigDecimal base = DokkanMultiplierTable.getSuperAttackBaseMultiplierPct(damageTier, specified == null ? fallback : specified);
+            return base;
+        }
+        BigDecimal first = null;
+        if (mode == CalcAttackModeEnum.SUPER) {
+            first = AttackModeStrategy.superBase(request);
+        }
+        if (lr) {
+            if (level == null || level < 1 || level > DokkanCalcConstants.LR_EZA_SA_LEVEL) {
+                level = inferLrLevel(first);
+            }
+            if (level != null) {
+                BigDecimal base = DokkanMultiplierTable.getSuperAttackBaseMultiplierPct(SuperAttackTierEnum.COLOSSAL, level);
+                return base;
+            }
+        }
+        return first == null ? DokkanCalcConstants.DEFAULT_FALLBACK_SA_BASE_PCT : first;
     }
 
-    private static long floorLong(BigDecimal v) {
-        return v.setScale(0, RoundingMode.FLOOR).longValue();
+    /** 无明确等级时使用旧版主必杀倍率分界。 */
+    private static Integer inferLrLevel(BigDecimal first) {
+        if (first == null) {
+            return null;
+        }
+        int eza = first.compareTo(DokkanCalcConstants.LR_EZA_PRIMARY_THRESHOLD);
+        if (eza >= 0) {
+            return DokkanCalcConstants.LR_EZA_SA_LEVEL;
+        }
+        int base = first.compareTo(DokkanCalcConstants.LR_BASE_PRIMARY_THRESHOLD);
+        return base >= 0 ? DokkanCalcConstants.LR_BASE_SA_LEVEL : null;
+    }
+
+    /** 回合反击档位优先于单次面板档位。 */
+    private static CounterTierEnum counterTier(TurnMultiActionConfig config, PanelCalcRequest request) {
+        String code = config.getNormalCounterTier();
+        CounterTierEnum selected = CounterTierEnum.parse(code);
+        if (selected == null) {
+            String fallback = request.getCounterTier();
+            selected = CounterTierEnum.parse(fallback);
+        }
+        return selected == null ? CounterTierEnum.TREMENDOUS : selected;
+    }
+
+    /** 将百分数转成有效的触发概率。 */
+    private static BigDecimal rate(BigDecimal pct) {
+        BigDecimal ratio = fraction(pct);
+        BigDecimal probability = clampRate(ratio);
+        return probability;
+    }
+
+    /** 潜力节点的每级概率对连击和暴击通用。 */
+    private static BigDecimal potentialRate(Integer level) {
+        BigDecimal count = BigDecimal.valueOf(level == null ? 0 : level);
+        BigDecimal raw = count.multiply(DokkanCalcConstants.POTENTIAL_PROC_PER_LEVEL);
+        BigDecimal probability = clampRate(raw);
+        return probability;
+    }
+
+    /** 仅用于输出，将小数概率转为两位小数的百分比。 */
+    static BigDecimal percent(BigDecimal rate) {
+        BigDecimal pct = rate.multiply(DokkanCalcConstants.HUNDRED);
+        BigDecimal rounded = display(pct);
+        return rounded;
     }
 }
