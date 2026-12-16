@@ -252,6 +252,38 @@ public class CardStatCalcServiceTest {
     }
 
     /**
+     * Boss 动前双攻击场景：同一防御参数下同时返回普攻与必杀承伤结果。
+     **/
+    @Test
+    public void bossPreActionPairReturnsNormalAndSuperOutcomes() {
+        DamageCalcRequest req = new DamageCalcRequest();
+        req.setMode("TAKEN");
+        req.setPlayerPropType("超技");
+        req.setEnemyPropType("超速");
+        DamageTakenInput taken = new DamageTakenInput();
+        taken.setBossPreActionPair(true);
+        taken.setEnemyBaseNormalAtk(new BigDecimal("600000"));
+        taken.setEnemyBaseSuperAtk(new BigDecimal("1320000"));
+        taken.setEnemySuperAtkRaisePct(new BigDecimal("80"));
+        taken.setEnemyMechanismBoostPcts(List.of(new BigDecimal("50"), new BigDecimal("50")));
+        taken.setPlayerDefensePanel(new BigDecimal("1000000"));
+        taken.setTypeDefBoostLevel(10);
+        taken.setGuardAll(true);
+        req.setTaken(taken);
+
+        DamageCalcResponse res = service.calculateDamage(req);
+        // 必杀：600,000 × (2.2 + 0.8) × 1.5 × 1.5 = 4,050,000；普攻：600,000 × 1.5 × 1.5 = 1,350,000
+        assertEquals(Long.valueOf(4050000L), res.getBossSuperResult().getResolvedEnemyAttackPanel());
+        assertEquals(Long.valueOf(1350000L), res.getBossNormalResult().getResolvedEnemyAttackPanel());
+        // takenResult 与 bossSuperResult 一致（必杀作为主结果）
+        assertSame(res.getBossSuperResult(), res.getTakenResult());
+        // 两个结果共享相同防御参数
+        assertEquals(res.getBossNormalResult().getEffectiveDefense(), res.getBossSuperResult().getEffectiveDefense());
+        // 普攻伤害应远低于必杀
+        assertTrue(res.getBossNormalResult().getMaxDamage() < res.getBossSuperResult().getMaxDamage());
+    }
+
+    /**
      * 验证固定数值严格分步顺序、UR 极限白值推导、HP 浮动被动与气力线性插值。
      **/
     @Test

@@ -6,6 +6,7 @@ import com.hb.dokkan.common.constants.ExceptionErrorCode;
 import com.hb.dokkan.common.domain.po.mysql.cards.CardPO;
 import com.hb.dokkan.common.domain.po.mysql.cards.CardStatePO;
 import com.hb.dokkan.common.domain.request.calc.DamageCalcRequest;
+import com.hb.dokkan.common.domain.request.calc.DamageTakenInput;
 import com.hb.dokkan.common.domain.request.calc.HpScalingParam;
 import com.hb.dokkan.common.domain.request.calc.PanelCalcRequest;
 import com.hb.dokkan.common.domain.request.calc.TurnMultiActionConfig;
@@ -147,6 +148,8 @@ public class CardStatCalcService {
 
         DamageOutcomeVO dealtOutcome = null;
         DamageOutcomeVO takenOutcome = null;
+        DamageOutcomeVO bossNormalOutcome = null;
+        DamageOutcomeVO bossSuperOutcome = null;
         if (mode == DamageCalcModeEnum.DEALT || mode == DamageCalcModeEnum.BOTH) {
             if (request.getDealt() == null) {
                 throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR, "计算造成伤害时 dealt 参数不能为空");
@@ -157,7 +160,24 @@ public class CardStatCalcService {
             if (request.getTaken() == null) {
                 throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR, "计算承受伤害时 taken 参数不能为空");
             }
-            takenOutcome = DamageSettlementCalculator.calculateDamageTaken(request.getTaken(), playerProp, enemyProp);
+            DamageTakenInput takenInput = request.getTaken();
+            if (Boolean.TRUE.equals(takenInput.getBossPreActionPair())) {
+                // Boss 动前双攻击场景：同一防御侧参数下分别推导普攻与必杀承伤
+                if (takenInput.getEnemyAttackPanel() != null) {
+                    throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR,
+                            "bossPreActionPair 模式不支持 enemyAttackPanel 直传，请改用 enemyBaseNormalAtk/enemyBaseSuperAtk 推导");
+                }
+                DamageTakenInput normalInput = JsonUtils.json2Object(JsonUtils.object2Json(takenInput), DamageTakenInput.class);
+                normalInput.setEnemyAttackType(DokkanCalcConstants.ENEMY_ATTACK_NORMAL);
+                DamageTakenInput superInput = JsonUtils.json2Object(JsonUtils.object2Json(takenInput), DamageTakenInput.class);
+                superInput.setEnemyAttackType(DokkanCalcConstants.ENEMY_ATTACK_SUPER);
+                superInput.setBossPreActionPair(false);
+                bossNormalOutcome = DamageSettlementCalculator.calculateDamageTaken(normalInput, playerProp, enemyProp);
+                bossSuperOutcome = DamageSettlementCalculator.calculateDamageTaken(superInput, playerProp, enemyProp);
+                takenOutcome = bossSuperOutcome;
+            } else {
+                takenOutcome = DamageSettlementCalculator.calculateDamageTaken(takenInput, playerProp, enemyProp);
+            }
         }
 
         return DamageCalcResponse.builder()
@@ -166,6 +186,8 @@ public class CardStatCalcService {
                 .enemyPropType(enemyProp.getDisplayName())
                 .dealtResult(dealtOutcome)
                 .takenResult(takenOutcome)
+                .bossNormalResult(bossNormalOutcome)
+                .bossSuperResult(bossSuperOutcome)
                 .build();
     }
 

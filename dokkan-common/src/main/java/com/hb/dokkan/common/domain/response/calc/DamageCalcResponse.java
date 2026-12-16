@@ -39,6 +39,17 @@ public class DamageCalcResponse implements Serializable {
 
     /**
      * 防御承受伤害结算结果（mode 为 TAKEN 或 BOTH 时返回）。
+     * 当 taken.bossPreActionPair = true 时，返回 Boss 必杀承伤结果（与 bossSuperResult 相同）。
      **/
     private DamageOutcomeVO takenResult;
+
+    /**
+     * Boss 动前普攻承伤结果（仅当 taken.bossPreActionPair = true 时返回）。
+     **/
+    private DamageOutcomeVO bossNormalResult;
+
+    /**
+     * Boss 动前必杀承伤结果（仅当 taken.bossPreActionPair = true 时返回）。
+     **/
+    private DamageOutcomeVO bossSuperResult;
 }

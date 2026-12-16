@@ -93,4 +93,14 @@ public class DamageTakenInput implements Serializable {
      * 敌方暴击扣除我方总体防御的百分比 %（例如 70 表示扣掉 70%，仅剩 30%），默认 0。
      **/
     private BigDecimal enemyCritDefIgnorePct = BigDecimal.ZERO;
+
+    /* ==================== Boss 动前双攻击场景 ==================== */
+
+    /**
+     * 是否计算 Boss 动前普攻与必杀两种承伤结果（默认 false）。
+     * 开启后：响应中额外返回 bossNormalResult（普攻承伤）与 bossSuperResult（必杀承伤），
+     * 两者共享本对象的防御侧与敌方基础参数，仅攻击方式不同。
+     * 要求：不得同时传 enemyAttackPanel（直传模式不支持双结果推导）。
+     **/
+    private Boolean bossPreActionPair = false;
 }
