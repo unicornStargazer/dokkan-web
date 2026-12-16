@@ -3,124 +3,156 @@ package com.hb.dokkan.service.calc;
 import com.hb.dokkan.common.constants.DokkanCalcConstants;
 import com.hb.dokkan.common.constants.ExceptionErrorCode;
 import com.hb.dokkan.common.domain.response.calc.CalcStepVO;
+import com.hb.dokkan.common.enums.calc.CalcStepEnum;
 import com.hb.dokkan.common.exception.domain.DokkanBizException;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.List;
 
+import static java.math.BigDecimal.ONE;
+import static java.math.BigDecimal.ZERO;
+
 /**
- * 数值计算包内通用数学、校验与步骤记录辅助类。
- * 精度约定：中间除法保留 {@link DokkanCalcConstants#CALC_SCALE} 位并 HALF_UP，最终游戏数值按规则 FLOOR 向下取整。
- **/
+ * @Description 面板与伤害共用的百分比、精度、校验与明细规则。
+ * @Author stargazer
+ * @Date 2026/12/16
+ */
 final class CalcMathHelper {
 
+    /** 仅提供无状态数值运算。 */
     private CalcMathHelper() {
     }
 
+    /** 可选加成缺省时按零处理。 */
     static BigDecimal nz(BigDecimal value) {
-        return value == null ? BigDecimal.ZERO : value;
+        return value == null ? ZERO : value;
     }
 
+    /** 判断是否存在加成或扣减，忽略小数位差异。 */
     static boolean isNonZero(BigDecimal value) {
-        return value != null && value.compareTo(BigDecimal.ZERO) != 0;
-    }
-
-    static boolean isPositive(BigDecimal value) {
-        return value != null && value.compareTo(BigDecimal.ZERO) > 0;
-    }
-
-    /**
-     * 单位 1 百分比换算为倍率：例如 50% -> 1.5。
-     **/
-    static BigDecimal pctToMultiplier(BigDecimal pct) {
-        return BigDecimal.ONE.add(nz(pct).divide(DokkanCalcConstants.HUNDRED, DokkanCalcConstants.CALC_SCALE, RoundingMode.HALF_UP));
-    }
-
-    static BigDecimal sumPcts(List<BigDecimal> values) {
-        if (values == null || values.isEmpty()) {
-            return BigDecimal.ZERO;
+        if (value == null) {
+            return false;
         }
-        BigDecimal total = BigDecimal.ZERO;
-        for (BigDecimal item : values) {
-            if (item != null) {
-                total = total.add(item);
+        int sign = value.signum();
+        return sign != 0;
+    }
+
+    /** 仅正数视为有效的概率或正向加成。 */
+    static boolean isPositive(BigDecimal value) {
+        if (value == null) {
+            return false;
+        }
+        int sign = value.signum();
+        return sign > 0;
+    }
+
+    /** 将百分数转成小数，按统一中间精度处理。 */
+    static BigDecimal fraction(BigDecimal pct) {
+        BigDecimal value = nz(pct);
+        BigDecimal ratio = value.divide(DokkanCalcConstants.HUNDRED, DokkanCalcConstants.CALC_SCALE, RoundingMode.HALF_UP);
+        return ratio;
+    }
+
+    /** 加成倍率以 1 为基准，空值表示没有加成。 */
+    static BigDecimal pctToMultiplier(BigDecimal pct) {
+        BigDecimal ratio = fraction(pct);
+        BigDecimal multiplier = ONE.add(ratio);
+        return multiplier;
+    }
+
+    /** 减伤、降攻和无视防御的剩余比例最低为零。 */
+    static BigDecimal remainingRatio(BigDecimal pct) {
+        BigDecimal ratio = fraction(pct);
+        BigDecimal remaining = ONE.subtract(ratio);
+        BigDecimal factor = nonNegative(remaining);
+        return factor;
+    }
+
+    /** 同一乘区内百分比相加，忽略缺省列表和空元素。 */
+    static BigDecimal sumPcts(List<BigDecimal> values) {
+        BigDecimal total = ZERO;
+        if (values != null) {
+            for (BigDecimal item : values) {
+                if (item != null) {
+                    total = total.add(item);
+                }
             }
         }
         return total;
     }
 
-    static BigDecimal applyMultiplierAndFlat(BigDecimal current, BigDecimal multiplier, BigDecimal flat) {
-        return current.multiply(multiplier).add(nz(flat));
-    }
-
+    /** 概率与生命比例限制在闭区间 [0, 1]。 */
     static BigDecimal clampRate(BigDecimal rate) {
-        if (rate.compareTo(BigDecimal.ZERO) < 0) {
-            return BigDecimal.ZERO;
-        }
-        if (rate.compareTo(BigDecimal.ONE) > 0) {
-            return BigDecimal.ONE;
-        }
-        return rate;
+        BigDecimal lowerBounded = nonNegative(rate);
+        BigDecimal bounded = lowerBounded.min(ONE);
+        return bounded;
     }
 
+    /** 避免超额扣减把乘区变成负值。 */
     static BigDecimal nonNegative(BigDecimal value) {
-        return value.compareTo(BigDecimal.ZERO) < 0 ? BigDecimal.ZERO : value;
+        BigDecimal bounded = value.max(ZERO);
+        return bounded;
     }
 
+    /** 游戏最终数值统一向下取整，不使用展示值再次计算。 */
     static long floorLong(BigDecimal value) {
-        return value.setScale(0, RoundingMode.FLOOR).longValue();
+        BigDecimal integer = value.setScale(0, RoundingMode.FLOOR);
+        long rounded = integer.longValue();
+        return rounded;
     }
 
+    /** 先按原精度加权，再对本次贡献向下取整。 */
+    static long scaledFloor(BigDecimal value, BigDecimal multiplier) {
+        BigDecimal scaled = value.multiply(multiplier);
+        long rounded = floorLong(scaled);
+        return rounded;
+    }
+
+    /** 节点等级缺省为零，越界时提示具体字段。 */
     static int validatePotentialLevel(Integer level, String label) {
-        int val = level == null ? 0 : level;
-        if (val < 0 || val > DokkanCalcConstants.MAX_POTENTIAL_NODE_LEVEL) {
-            throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR,
-                    label + "必须在 0-" + DokkanCalcConstants.MAX_POTENTIAL_NODE_LEVEL + " 之间");
+        int value = level == null ? 0 : level;
+        if (value < 0 || value > DokkanCalcConstants.MAX_POTENTIAL_NODE_LEVEL) {
+            throw new DokkanBizException(ExceptionErrorCode.CALC_PARAM_ERROR, label + "必须在 0-" + DokkanCalcConstants.MAX_POTENTIAL_NODE_LEVEL + " 之间");
         }
-        return val;
+        return value;
     }
 
-    static String appendFlatDetail(String detail, BigDecimal flat) {
-        return isNonZero(flat) ? detail + "，再加固定值 +" + fmt(flat) : detail;
+    /** 保留面板和概率明细使用的展示精度。 */
+    static BigDecimal display(BigDecimal value) {
+        BigDecimal rounded = value.setScale(DokkanCalcConstants.DISPLAY_SCALE, RoundingMode.HALF_UP);
+        return rounded;
     }
 
+    /** 倍率显示保留四位有效小数并去掉尾零。 */
+    static BigDecimal displayMultiplier(BigDecimal value) {
+        BigDecimal rounded = value.setScale(DokkanCalcConstants.MULTIPLIER_DISPLAY_SCALE, RoundingMode.HALF_UP);
+        BigDecimal stripped = rounded.stripTrailingZeros();
+        return stripped;
+    }
+
+    /** 将明细中的小数转为无科学计数法的文本。 */
     static String fmt(BigDecimal value) {
-        if (value == null) {
-            return "0";
-        }
-        BigDecimal scaled = value.setScale(DokkanCalcConstants.MULTIPLIER_DISPLAY_SCALE, RoundingMode.HALF_UP)
-                .stripTrailingZeros();
-        return scaled.scale() < 0
-                ? scaled.setScale(0, RoundingMode.HALF_UP).toPlainString()
-                : scaled.toPlainString();
+        BigDecimal number = nz(value);
+        BigDecimal scaled = displayMultiplier(number);
+        String text = scaled.toPlainString();
+        return text;
     }
 
-    static CalcStepVO buildStep(String code,
-                                String name,
-                                BigDecimal multiplier,
-                                BigDecimal flatBonus,
-                                String detail,
-                                BigDecimal intermediateValue) {
-        return CalcStepVO.builder()
-                .code(code)
-                .name(name)
-                .multiplier(multiplier == null ? null : multiplier.setScale(DokkanCalcConstants.MULTIPLIER_DISPLAY_SCALE, RoundingMode.HALF_UP).stripTrailingZeros())
-                .flatBonus(isNonZero(flatBonus) ? flatBonus : null)
-                .detail(detail)
-                .intermediateValue(intermediateValue == null ? null : intermediateValue.setScale(DokkanCalcConstants.DISPLAY_SCALE, RoundingMode.HALF_UP))
-                .build();
-    }
-
-    static void recordStep(List<CalcStepVO> steps,
-                           String code,
-                           String name,
-                           BigDecimal multiplier,
-                           BigDecimal flatBonus,
-                           String detail,
-                           BigDecimal intermediateValue) {
-        if (steps != null) {
-            steps.add(buildStep(code, name, multiplier, flatBonus, detail, intermediateValue));
+    /** 统一明细精度。仅展示值取舍，不影响后续运算。 */
+    static CalcStepVO buildStep(CalcStepEnum step, BigDecimal multiplier, String detail, BigDecimal value) {
+        CalcStepVO record = new CalcStepVO();
+        String code = step.getCode();
+        String label = step.getLabel();
+        BigDecimal intermediate = display(value);
+        record.setCode(code);
+        record.setName(label);
+        record.setDetail(detail);
+        record.setIntermediateValue(intermediate);
+        if (multiplier != null) {
+            BigDecimal factor = displayMultiplier(multiplier);
+            record.setMultiplier(factor);
         }
+        return record;
     }
 }
